@@ -242,6 +242,9 @@ variables of the service (`FactorySettings`):
 | How far checks, setup commands and git stand back for other programs, 0 to 19 (`FACTORY_NICE`) | 15 |
 | Tokens that a task may use before it is held (`FACTORY_TASK_TOKENS`) | none: no limit |
 | Tokens that all tasks together may use in 24 hours (`FACTORY_DAY_TOKENS`), and in 7 days (`FACTORY_WEEK_TOKENS`) | none: no limit |
+| Tasks in a row that failed or got stuck before no new one starts by itself, or `off` (`FACTORY_PAUSE_AFTER_FAILED`) | 3 |
+| Tasks that need a person before no new one starts by itself, or `off` (`FACTORY_PAUSE_AT_WAITING`) | 5 |
+| Whether no new task starts by itself while the main branch is red, `yes` or `no` (`FACTORY_PAUSE_ON_RED_MAIN`) | `yes` |
 | Harness of a worker with a `model` and no `harness` (`FACTORY_DEFAULT_HARNESS`) | `claude-code` |
 | Port of the dashboard, or `off` (`FACTORY_DASHBOARD_PORT`) | 8630 |
 | Whether the home page, the inbox and the task pages update without reloading, `yes` or `no` (`FACTORY_LIVE_PAGES`) | `yes` |

@@ -1,0 +1,216 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// At which stages the work is compared with what was asked for, and which words of people count.
+TestCase subclass: TaskIntentTest
+
+  leaf: name gives: kind with: more =>
+    verdicts := #(#{"name" => "ok", "stage" => "end", "gate" => nil, "when" => "w"})
+    GraphFixture
+      leaf: name
+      worker: "w"
+      to: "end"
+      with: (#{"result" => #{"gives" => kind, "verdicts" => verdicts}} merge: more)
+
+  scope: stages =>
+    (BlueprintCodec
+      decode: (GraphFixture scope: "foreman" start: (stages first at: "name") stages: stages)
+    ) unwrap
+
+  stage: name in: scope => scope allStages detect: [:s | s name =:= name]
+
+  recorded: scope =>
+    encoded := BlueprintCodec encodeNew: scope
+    names := (encoded at: "stages") select: [:s | s includesKey: "sameIntent"]
+    names collect: [:s | s at: "name"]
+
+  testItIsOnAtEachReviewOfAChange =>
+    code := self leaf: "code" gives: "commits" with: #{}
+    look := self leaf: "look" gives: "findings" with: #{}
+    scope := self scope: #(code, look)
+    // As a definition has it that says nothing about it.
+    open := scope withStages: (scope stages collect: [:s | s withSameIntent: nil])
+    self assert: (self recorded: open) equals: #("look")
+    off := scope withStages: (scope stages collect: [:s | s withSameIntent: false])
+    self assert: (self recorded: off) equals: #()
+    // Nothing is changed there.
+    only := (self scope: #(look)) withStages: #((self stage: "look" in: scope) withSameIntent: nil)
+    self assert: (self recorded: only) equals: #()
+
+  /// Also where the task is made of the issue, and the plan of the task.
+  testItIsOnAtTheTaskAndThePlan =>
+    scope := self scope: #(
+      self leaf: "triage" gives: "task" with: #{},
+      self leaf: "plan" gives: "plan" with: #{},
+      self leaf: "code" gives: "commits" with: #{},
+      self leaf: "tell" gives: "text" with: #{}
+    )
+    open := scope withStages: (scope stages collect: [:s | s withSameIntent: nil])
+    self assert: (self recorded: open) equals: #("triage", "plan")
+
+  assumed: more =>
+    #{"open" => "Which date?", "chosen" => "The last.", "decides" => true} merge: more
+
+  /// A yes counts for what the question lists, and for nothing that was assumed after it.
+  testAYesCountsForWhatTheQuestionLists =>
+    plan := (self stage: "plan" in: (self scope: #(self leaf: "plan" gives: "plan" with: #{})))
+      withSameIntent: true
+    ended := [:intent :list |
+      intent
+        applying: (JournalEvent
+          stageCompleted: "plan"
+          outputs: #{"text" => "P", "assumptions" => list}
+        )
+        at: plan
+    ]
+    one := ended
+      value: TaskIntent new
+      value: #(self assumed: #{"decides" => false}, self assumed: #{})
+    self assert: one unsettled size equals: 1
+    // What decides comes first.
+    self assert: (one assumedText includesSubstring: "The agent assumed:\n\n- **Which date?** The last. (Decides what is built.)"
+    )
+    other := self answered: "yes" at: "approve" to: (self opened: "Go on?" in: one)
+    self assert: other unsettled size equals: 1
+    self assert: other decisions first isPlainYes
+    words := self
+      answered: "The first date."
+      at: "approve"
+      to: (self opened: one assumedText in: one)
+    self assert: words unsettled size equals: 1
+    yes := self
+      answered: "yes"
+      at: "approve"
+      to: (self opened: "{one assumedText}\n\nGo on?" in: one)
+    self assert: yes unsettled equals: #()
+    self assert: yes assumedText equals: ""
+    self assert: yes decisions first isPlainYes
+    self assert: (yes assumedView first includesSubstring: "A person has said yes to this:")
+    again := ended value: yes value: #(self assumed: #{"chosen" => "The first."})
+    self assert: again unsettled size equals: 1
+
+  /// The button of the service, and an approval of two people.
+  testEachButtonThatIsAYesCountsOnceTheApprovalIsOver =>
+    a := Assumption new: #{#open => "Which date?", #chosen => "The last.", #decides => true}
+    one := TaskIntent new withAssumed: #{"plan" => #(a)}
+    plan := Approvals opened: ((self
+      stage: "plan"
+      in: (self scope: #(self leaf: "plan" gives: "plan" with: #{}))
+    ) withApprovals: 2
+    )
+    asked := one
+      applying: (JournalEvent
+        gateOpened: "plan"
+        gate: "approval"
+        prompt: one assumedText
+        reason: nil
+      )
+      at: plan
+    yes := JournalEvent gateAnswered: "approval" answer: Approvals yes who: "ann" through: "t"
+    half := asked applying: yes stillOpen at: plan
+    // The second person has to see the list too.
+    self assert: half unsettled size equals: 1
+    self assert: half assumedText equals: one assumedText
+    self assert: (half applying: yes at: plan) unsettled equals: #()
+    self assert: half decisions first isPlainYes
+    dropped := asked
+      applying: (JournalEvent
+        gateAnswered: "approval"
+        answer: Approvals drop
+        who: "ann"
+        through: "t"
+      )
+      at: plan
+    self assert: dropped unsettled size equals: 1
+
+  /// All that a yes is to can be read.
+  testWhatIsAssumedIsShownWhole =>
+    long := (("a" repeat: 990) ++ " and more")
+    form := AssumptionsForm new
+    self
+      assert: (form problemsIn: #{"assumptions" => #(self assumed: #{"chosen" => long})})
+      equals: #()
+    self assert: ((Assumption from: (self assumed: #{"chosen" => long})) text
+      includesSubstring: " and more"
+    )
+    self deny: (form problemsIn: #{
+      "assumptions" => #(self assumed: #{"chosen" => long ++ " and more"})
+    }
+    ) isEmpty
+
+  /// The service says beside its own question why it asks.
+  testAYesToTheMergeIsOneToWhatWasAssumed =>
+    a := Assumption new: #{#open => "Which date?", #chosen => "The last.", #decides => true}
+    one := TaskIntent new withAssumed: #{"plan" => #(a)}
+    self assert: (one mergeProblem
+      startsWith: "agents have assumed one thing that the issue leaves open"
+    )
+    merge := MergeQuestion new: #{
+      #url => "u",
+      #commit => "c",
+      #base => "main",
+      #prompt => "Merge it?"
+    }
+    ask := [:why |
+      asked := one applying: ((merge withReason: why) eventIn: "ship") at: nil
+      self answered: "yes" at: MergeQuestion gate to: asked
+    ]
+    self assert: (ask value: "x\n\n{one assumedText}") mergeProblem equals: ""
+    self deny: (ask value: "x") mergeProblem isEmpty
+    // One that decides nothing asks nobody.
+    small := TaskIntent new withAssumed: #{"plan" => #(a withDecides: false)}
+    self assert: small mergeProblem equals: ""
+
+  testATaskOfAnEarlierBuildGoesOnWithout =>
+    look := self stage: "look" in: (self scope: #(self leaf: "look" gives: "findings" with: #{}))
+    self assert: look sameIntent equals: nil
+    self deny: (TaskIntent new asks: look)
+    self assert: (TaskIntent new asks: (look withSameIntent: true))
+
+  answered: text at: gate to: intent =>
+    intent applying: (JournalEvent gateAnswered: gate answer: text who: "ann" through: "t") at: nil
+
+  opened: prompt in: intent =>
+    intent
+      applying: (JournalEvent gateOpened: "plan" gate: "approve" prompt: prompt reason: nil)
+      at: nil
+
+  testWordsOfPeopleCountInTheirOrder =>
+    asked := self opened: "May it be red?" in: TaskIntent new
+    one := self answered: "yes" at: "approve" to: asked
+    two := one
+      applying: (JournalEvent instructionGiven: "Make it blue." who: "bob" through: "t")
+      at: nil
+    self assert: (two decisions collect: [:d | d text]) equals: #("yes", "Make it blue.")
+    self assert: ((two view at: 2) startsWith: "Decision 1, by a person (ann):")
+    self assert: ((two view at: 2) includesSubstring: "> May it be red?")
+    // A yes to a push says nothing about what is wanted.
+    pushed := self answered: "yes" at: PushQuestion gate to: two
+    self assert: pushed decisions size equals: 2
+    self assert: pushed form isNil
+
+  testAnEarlierComparisonHoldsUntilSomethingChanges =>
+    look := (self stage: "look" in: (self scope: #(self leaf: "look" gives: "findings" with: #{})))
+      withSameIntent: true
+    code := self stage: "code" in: (self scope: #(self leaf: "code" gives: "commits" with: #{}))
+    read := [:text :intent |
+      record := #{"issue" => "ENG-7", "sum" => text, "text" => text}
+      intent applying: (JournalEvent issuesRead: "look" attempt: 1 issues: #(record)) at: look
+    ]
+    enter := [:intent | intent applying: (JournalEvent stageEntered: "look" attempt: 1) at: look]
+    done := (read value: "a" value: (enter value: TaskIntent new))
+      applying: (JournalEvent stageCompleted: "look" outputs: #{"text" => "", "intent" => #{}})
+      at: look
+    self assert: done changed equals: #()
+    again := read value: "a" value: (enter value: done)
+    self deny: again isAsked
+    // The issue has another text by now.
+    other := read value: "b" value: (enter value: done)
+    self assert: other isAsked
+    self assert: other changed equals: #("ENG-7")
+    self assert: (other heading includesSubstring: "ENG-7 have changed")
+    self assert: (enter value: (self answered: "Blue, please." at: "approve" to: done)) isAsked
+    asked := self opened: "Merge?" in: done
+    self deny: (enter value: (self answered: "yes" at: "approve" to: asked)) isAsked
+    worked := done applying: (JournalEvent stageCompleted: "code" outputs: #{"text" => ""}) at: code
+    self assert: (enter value: worked) isAsked

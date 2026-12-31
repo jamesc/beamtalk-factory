@@ -1,0 +1,323 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The work of a task compared with what was asked for: `plan` with an approval, `build`, and the
+/// looks `review` and `try`, which can send the work back to `build`.
+TestCase subclass: IntentWalkTest
+
+  verdict: name to: target with: more =>
+    #{"name" => name, "stage" => target, "gate" => nil, "when" => "It is {name}."} merge: more
+
+  leaf: name to: to gives: kind verdicts: verdicts with: more =>
+    GraphFixture
+      leaf: name
+      worker: name
+      to: (to collect: [:t | #(t, "It leads there.")])
+      with: (#{"result" => #{"gives" => kind, "verdicts" => verdicts}} merge: more)
+
+  look: name to: next =>
+    self
+      leaf: name
+      to: #(next, "build")
+      gives: "findings"
+      verdicts: #(
+        self verdict: "clean" to: next with: #{},
+        self verdict: "needs-changes" to: "build" with: #{"returnsFindings" => true}
+      )
+      with: #{"sameIntent" => true, "inputs" => "The plan."}
+
+  walk =>
+    GraphFixture walk: (GraphFixture
+      scope: "foreman"
+      start: "plan"
+      stages: #(
+        self
+          leaf: "plan"
+          to: #("build")
+          gives: "plan"
+          verdicts: #(self verdict: "ready" to: "build" with: #{})
+          with: #{"gates" => #((GraphFixture gate: "approve" when: nil) at: "approvals" put: 1)},
+        self
+          leaf: "build"
+          to: #("review")
+          gives: "commits"
+          verdicts: #(self verdict: "done" to: "review" with: #{})
+          with: #{"inputs" => "The plan."},
+        self look: "review" to: "try",
+        self look: "try" to: "end"
+      )
+    )
+      |> withRequest: "Sort the list by date. Fix ENG-7."
+
+  say: object => "Text.\n\n```json\n{Json generate: object}\n```"
+
+  entry: more =>
+    #{
+      "between" => #("issue", "change"),
+      "asked" => "Sort the list by date.",
+      "became" => "It is sorted by name.",
+      "fix" => "change",
+      "decision" => nil
+    } merge: more
+
+  looked: verdict drift: drift =>
+    self say: #{
+      "verdict" => verdict,
+      "findings" => #(),
+      "intent" => #{"wants" => "The list by date.", "drift" => drift}
+    }
+
+  /// A look that isn't asked what was asked for.
+  plain: verdict => self say: #{"verdict" => verdict, "findings" => #()}
+
+  script: more =>
+    base := #{
+      "stage plan" => #(
+        self say: #{"verdict" => "ready", "files" => #{"change" => #("a.js"), "new" => #()}}
+      ),
+      "gate approve" => #("yes"),
+      "stage build" => #(
+        self say: #{"verdict" => "done"},
+        self say: #{"verdict" => "done"},
+        self say: #{"verdict" => "done"}
+      )
+    }
+    base merge: more
+
+  play: more => WalkPlayer play: self walk script: (self script: more)
+
+  place: text in: prompt => (prompt split: text) first size
+
+  testTheReviewBeginsWithTheIssueInItsOwnWords =>
+    #[log, events, done, prompts] := self play: #{
+      "issues plan" => #("Sort the list by date."),
+      "issues build" => #("Sort the list by date."),
+      "issues review" => #("Sort the list by date."),
+      "issues try" => #("Sort the list by date."),
+      "stage review" => #(self looked: "clean" drift: #()),
+      "stage try" => #(self plain: "clean")
+    }
+    self assert: log last equals: "finish"
+    review := prompts at: 3
+    issue := self place: "# The issue ENG-7" in: review
+    decided := self place: "# What people decided since then" in: review
+    self assert: (self place: "# What was asked for" in: review) < issue
+    self assert: issue < decided
+    self assert: decided < (self place: "# Output of the stage `plan`" in: review)
+    // It is there once.
+    self assert: (review split: "# The issue ENG-7") size equals: 2
+    self assert: (review includesSubstring: "Decision 1, by a person (ann):")
+    // The other look is at the same work, so it isn't asked again.
+    self deny: (prompts last includesSubstring: "`intent`")
+    self deny: ((prompts at: 2) includesSubstring: "`intent`")
+    ended := events
+      detect: [:e | e kind =:= #StageCompleted and: [(e data at: "stage") =:= "review"]]
+    said := (ended data at: "outputs") at: "intent"
+    self assert: (said at: "wants") equals: "The list by date."
+    self assert: (said at: "drift") equals: #()
+    self assert: (said at: "changed") equals: #()
+    self assert: (done isKindOf: BlueprintWalk)
+
+  testAnIssueWithAnotherTextIsComparedAsItIsNow =>
+    #[_, events, _, prompts] := self play: #{
+      "issues plan" => #("Sort the list by date."),
+      "issues build" => #("Sort the list by date."),
+      "issues review" => #("Sort the list by size."),
+      "stage review" => #(self looked: "clean" drift: #())
+    }
+    self assert: ((prompts at: 3) includesSubstring: "ENG-7 have changed since the task began")
+    self assert: ((prompts at: 3) includesSubstring: "> Sort the list by size.")
+    ended := events
+      detect: [:e | e kind =:= #StageCompleted and: [(e data at: "stage") =:= "review"]]
+    self assert: (((ended data at: "outputs") at: "intent") at: "changed") equals: #("ENG-7")
+
+  /// Anybody may have written what is new, so no agent builds it before a person has said so.
+  testWhatIsNewInTheIssueIsAQuestionToAPerson =>
+    new := self entry: #{"asked" => "Add a login too.", "became" => "There is none."}
+    #[log, _, _, prompts] := self play: #{
+      "issues plan" => #("Sort the list by date."),
+      "issues build" => #("Sort the list by date."),
+      "issues review" => #("Sort the list by date. Add a login too."),
+      "stage review" => #(
+        self looked: "needs-changes" drift: #(new),
+        self looked: "clean" drift: #(new at: "fix" put: "task")
+      )
+    }
+    self assert: ((prompts at: 4) includesSubstring: "a person has to say whether that counts")
+    self assert: log last equals: "wait at result"
+
+  /// A point is missing, or something is there that nobody asked for.
+  testAFaultOfTheChangeGoesBackToBeMended =>
+    #(
+      self entry: #{"became" => "There is no list."},
+      self entry: #{
+        "asked" => "",
+        "became" => "There is a button too.",
+        "between" => #("plan", "change")
+      }
+    )
+      do: [:e |
+        #[log, _, _, prompts] := self play: #{
+          "stage review" => #(
+            self looked: "clean" drift: #(e),
+            self looked: "needs-changes" drift: #(e),
+            self looked: "clean" drift: #()
+          ),
+          "stage try" => #(self plain: "clean")
+        }
+        self assert: (log includes: "review -> build")
+        self assert: ((prompts at: 4) includesSubstring: "`clean` can't have an entry in `drift`")
+        self assert: ((prompts at: 5) includesSubstring: "> - This isn't what was asked for.")
+        // There are other commits, so it is compared again.
+        self assert: ((prompts at: 6) includesSubstring: "`intent`")
+        self assert: log last equals: "finish"
+      ]
+
+  /// The plan, the code and the tests agree with each other.
+  wrongPlan =>
+    self looked: "clean" drift: #(self entry: #{"fix" => "plan", "between" => #("issue", "plan")})
+
+  testAFaultOfThePlanIsAQuestionToAPerson =>
+    #[log, _, open, _] := self play: #{"stage review" => #(self wrongPlan)}
+    self assert: log last equals: "wait at result"
+    gate := open openedGate
+    self assert: gate answers equals: #("Leave it as it is")
+    self assert: (gate prompt includesSubstring: "\n- Asked for: Sort the list by date.")
+    self assert: (gate prompt
+      includesSubstring: "What is asked for, as the reviewer reads it: The list by date."
+    )
+    given := [:text | GateAnswer gate: "result" answer: text who: "ann" through: "t"]
+    self assert: ((open unclear: (given value: "ok")) includesSubstring: "not clear what is right")
+    self assert: (open unclear: (given value: "leave it as it is.")) isNil
+    self assert: (open unclear: (given value: "Leave it, but in blue")) notNil
+    self assert: (open unclear: (given value: "By date, newest first.")) isNil
+
+  testToLeaveItCountsAsDecided =>
+    #[log, _, done, prompts] := self play: #{
+      "stage review" => #(self wrongPlan),
+      "gate result" => #("Leave it as it is."),
+      "stage try" => #(self plain: "clean")
+    }
+    self assert: (log includes: "review -> try")
+    self assert: log last equals: "finish"
+    self deny: (prompts last includesSubstring: "`intent`")
+    self assert: done intent decisions size equals: 2
+    self assert: (done intent decisions last question includesSubstring: "Sort the list by date.")
+
+  testOtherWordsGoToTheAgentThatWritesTheChange =>
+    #[log, _, _, prompts] := self play: #{
+      "stage review" => #(
+        self wrongPlan,
+        self looked: "clean" drift: #(self entry: #{"decision" => 2, "fix" => "plan"})
+      ),
+      "gate result" => #("By date, newest first."),
+      "stage try" => #(self plain: "clean")
+    }
+    self assert: (log includes: "review -> build")
+    // The service gives the words itself, as anything could stand in the output of a reviewer.
+    self assert: ((prompts at: 4) includesSubstring: "# What a person has said is right")
+    self assert: ((prompts at: 4) includesSubstring: "Decision 2, by a person (ann):")
+    self assert: ((prompts at: 4) includesSubstring: "\n\n> By date, newest first.")
+    self deny: ((prompts at: 2) includesSubstring: "# What a person has said is right")
+    // What a person wants is no difference, so nobody is asked again.
+    self assert: ((prompts at: 5) includesSubstring: "Decision 2, by a person (ann):")
+    self assert: log last equals: "finish"
+
+  testTheForemanLooksAtItFirst =>
+    missed := CheckedResult new: #{
+      #by => #foreman,
+      #decision => #back,
+      #reason => "The issue wants it by date.",
+      #missed => #(ClaimFinding must: true where: "a.js" what: "It isn't by date."),
+      #commits => #{"app" => "c1"}
+    }
+    #[log, _, _, _] := self play: #{
+      "stage review" => #(self wrongPlan, self looked: "clean" drift: #()),
+      "result review" => #(missed),
+      "gate result" => #("As the reviewer says", "Leave it as it is"),
+      "stage try" => #(self plain: "clean")
+    }
+    // First who is right about the review, and then what is right about the plan.
+    self assert: (log select: [:l | l =:= "open result"]) size equals: 2
+    self assert: log last equals: "finish"
+    #[again, _, _, prompts] := self play: #{
+      "stage review" => #(self looked: "clean" drift: #(), self looked: "clean" drift: #()),
+      "result review" => #(missed),
+      "gate result" => #("As the foreman says"),
+      "stage try" => #(self plain: "clean")
+    }
+    self assert: (again includes: "review -> build")
+    self assert: ((prompts at: 4) includesSubstring: "a.js: It isn't by date.")
+
+  testAnAgentThatCannotGoOnIsNotAsked =>
+    stuck := self say: #{"verdict" => "stuck", "needs" => "A key."}
+    #[log, _, _, _] := self play: #{"stage review" => #(stuck)}
+    self assert: (log last startsWith: "hold: the agent of stage 'review' can't go on")
+
+  /// An instruction that comes while the agent works changes nothing about the form of its result.
+  testAnInstructionMeanwhileDoesNotChangeTheForm =>
+    #[_, _, open, _] := self play: #{"stage review" => #(self looked: "clean" drift: #())}
+    told := open applying: (JournalEvent instructionGiven: "Blue." who: "bob" through: "t")
+    self deny: told intent isAsked
+    self assert: told formHere intent isNil
+    #[_, _, before, _] := self play: #{}
+    asked := before applying: (JournalEvent instructionGiven: "Blue." who: "bob" through: "t")
+    self assert: asked formHere intent decisions equals: 2
+
+  /// `plan`, which lists what it assumes.
+  listing =>
+    data := BlueprintCodec encode: self walk blueprint
+    stages := (data at: "stages")
+      collect: [:s | (s at: "name") =:= "plan" ifTrue: [s at: "sameIntent" put: true] ifFalse: [s]]
+    (GraphFixture walk: (data at: "stages" put: stages)) withRequest: self walk request
+
+  assuming: list =>
+    self say: #{
+      "verdict" => "ready",
+      "files" => #{"change" => #("a.js"), "new" => #()},
+      "assumptions" => list
+    }
+
+  /// It stands before anything else that the person reads, and the reviewer looks at it.
+  testWhatThePlanAssumesIsShownFirst =>
+    one := #{"open" => "Which date?", "chosen" => "The day it was made.", "decides" => true}
+    #[log, events, _, prompts] := WalkPlayer
+      play: self listing
+      script: (self script: #{
+        "stage plan" => #(self plain: "ready", self assuming: #(one)),
+        "stage review" => #(self looked: "clean" drift: #()),
+        "stage try" => #(self plain: "clean")
+      }
+      )
+    self assert: log last equals: "finish"
+    // The first answer didn't say it.
+    self assert: ((prompts at: 2) includesSubstring: "`assumptions` has to be a list")
+    asked := (events detect: [:e | e kind =:= #GateOpened]) data at: "prompt"
+    self assert: (asked startsWith: "The issue leaves this open. The agent assumed:")
+    self assert: (asked includesSubstring: "** The day it was made.")
+    review := prompts at: 4
+    self
+      assert: (review includesSubstring: "# What agents have assumed, as the issue leaves it open")
+    self assert: (review includesSubstring: "A person has said yes to this:")
+    self assert: (review includesSubstring: "- Look at each thing above that agents have assumed.")
+
+  /// The foreman says what differs, and the planner gets that.
+  testAPlanThatSolvesAnotherProblemGoesBack =>
+    e := Drift from: (self entry: #{"between" => #("issue", "plan"), "fix" => "plan"})
+    back := CheckedResult new: #{
+      #by => #foreman,
+      #decision => #back,
+      #reason => "It solves another problem.",
+      #drift => #(e)
+    }
+    #[log, _, _, prompts] := WalkPlayer
+      play: self listing
+      script: (self script: #{
+        "stage plan" => #(self assuming: #(), self assuming: #()),
+        "result plan" => #(back)
+      }
+      )
+    self assert: ((prompts at: 2)
+      includesSubstring: "Not what was asked for. Asked for: Sort the list by date. Planned: "
+    )
+    self assert: (log includes: "plan -> build")

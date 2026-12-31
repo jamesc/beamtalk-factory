@@ -240,13 +240,18 @@ has a part in it.
 - **The names** are those of your Linear team, GitLab project or GitHub repository. Upper and lower case don't matter. On GitLab it is the name of a label if
   [labels stand for the status](../README.md#what-willow-writes-to-work-items), such as `"status::doing"`.
   On GitHub they are *Draft*, *Backlog*, *Todo*, *In progress* and *In review*, or [labels](../README.md#a-task-about-an-issue-on-github) where the repository has no status.
+- **`willow check`** names a status that the Linear team or GitLab project doesn't have. For GitHub it doesn't look yet. The Setup
+  page shows the status of each stage.
 - **If the work goes back**, from `verify` to `build`, the issue is *In progress* again.
 - **A stage without `status`** leaves the status as it is. A part without one has that of the stage around it. A skipped stage sets nothing.
-- **If somebody changes the status** while the task runs, or closes the issue, Willow leaves it alone for the rest of the task. The task's page says so.
+- **If somebody changes the status** while the task runs, or closes the issue, Willow leaves it alone for the rest of the task. The task's page says so,
+  and who it was. With GitLab's or GitHub's own status it only says *someone*.
+  If it is the very status that the next stage names, Willow can't tell that from its own change and goes on.
 - **If the task is cancelled**, or you end it at an approval or by a no to the push, the issue gets the status back that it had before. That too only
   if nobody has changed it since.
 - **A status that closes the issue** can't be set here. The merge does that.
-- **If it can't be set**, the task goes on, and its page says why. The next stage with a `status` tries again.
+- **If it can't be set**, the task goes on, and its page says why. If the issue tracker can't be reached, Willow tries again for about
+  half a minute, and then begins the stage. It doesn't come back to this status: the next stage with a `status` sets its own.
 - **Which issue it is:** the one that a stage with `updateIssue` names. Until then, or without such a stage, it is the one in the text of the task:
   - Without `updateIssue`, if the text names only one.
   - With `updateIssue`, if the first line is only the name or address, such as `ENG-7` or *Work on ENG-7.*
@@ -584,6 +589,38 @@ stage a way leaves out.
 - **What was skipped is recorded** in the full log before the task goes on: which stage, by which condition, the labels, the limits, and who decided. The task's page shows the stage as *skipped*, with the
   reason, and `willow status <task>` says it too. Each push adds the size that Willow measured.
 - **If one of the ways has `updateIssue`,** the others with the same result need the same one.
+
+## The change compared with the issue
+
+The task, the plan, the code and its tests can all agree with each other and still not be what the issue asks for. So the first stage with `checkAs: findings` that sees a commit compares it with
+the issue. You don't have to turn that on, and it holds without a plan too:
+
+1. Its prompt begins with the issue in its own words, with the comments that count, and then what people decided since then, by number: answers, instructions, and why they sent the task back. The task
+   and the plan come after that. Without an issue, the text of the task takes its place.
+2. The agent first says in one or two sentences what is asked for. Then it names each difference: the two that differ (issue, task, plan or change), the sentence that asks for it, and what was made of it.
+   Something that nobody asked for is a difference too.
+3. The foreman checks both.
+
+| The difference | What happens |
+|---|---|
+| **The change is wrong** | It counts as something to fix, so the task goes where the result with `returnsFindings` leads. |
+| **The task or the plan is wrong, and the change follows it** | Willow asks you. *Leave it as it is* counts as decided. If you say what is right, the work goes back to be fixed, and your words count more than the task and the plan. |
+| **A person decided it so** | Nothing. The full log says which decision. A plain *yes* is not enough, as it doesn't say to what. |
+| **The issue has changed since the task began** | Willow asks you whether the new text counts, as anybody may have written it. |
+
+- **A later stage** such as `try` isn't asked again about the same commits. It is, if a person has said something since, or if the issue has another text.
+- **If the issue has changed,** the agent gets its text of now, and the full log names the issue.
+- **To turn it off,** write `sameIntent: false` in the `x-willow` of that stage, also at one with `checkAs: task` or `plan`. If you turn it off at one of two reviews, the other one makes the comparison.
+- **A task that has started already** keeps the way that it began with.
+
+The task and the plan are compared with the issue before that, at each stage with `checkAs: task` or `checkAs: plan`:
+
+- **The foreman** compares the issue in its own words, and what people decided, with the task or the plan. While something differs that nobody has decided, it can't accept the result. The work goes back
+  to the stage up to twice, and then Willow asks you.
+- **What was assumed:** the agent lists what the issue leaves open and what it has chosen itself, and whether that decides what is built. You see the list first when Willow asks you something, such as at
+  the approval of the plan. Your yes counts for the list too, or with more approvals the last one that is needed. The review of the change gets it as well.
+- **No approval is left out on an assumption:** a way with `skips` past a stage with approvals is closed while something is assumed that decides what is built and nobody has said yes to it. If a way without a condition leads past it, nothing is pushed, and the work goes to that stage after all.
+- **Nothing is merged on one either:** Willow asks before the merge then, also where the operator's file lets it merge without a yes.
 
 ## Each point of the task, with evidence
 
