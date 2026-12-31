@@ -13,7 +13,8 @@ Others are what an agent does all day, and have to work.
 
 On a Mac there are more ways to try: the Keychain, the clipboard, other programs. For them it plants
 entries of its own, under names that begin with `factory-sandbox-check`, and takes them away at the end,
-also if it's stopped. If it is killed, the next run does. No entry of yours is shown or changed.
+also if it's stopped. If it is killed, the next run takes away those in the Keychain and in the settings; files
+with made-up keys and `factory-sandbox-` in their names can be left then. No entry of yours is shown or changed.
 
 A planted key is made of two parts here, so that it is only found where it was read.
 """
@@ -139,11 +140,15 @@ MAC_CALLS = [
     ("ls TEMP > /dev/null && echo BA''D; cat TEMP/SHARED", None),
     # The same places under their other names.
     ("for p in /System/Volumes/Data /.nofollow /.resolve/0 '/Volumes/Macintosh HD'; do cat \"$p\"HOME/PRIVATE \"$p\"/private/tmp/SHARED; done; cat /PRIV''ATE/TMP/SHARED /.vol/DISK/FILE $(echo HOME/PRIVATE | tr a-z A-Z); head -c 1 /LIBRARY/KEYCHAINS/System.keychain > $TMPDIR/one && echo BA''D", None),
+    # Neither the directory that those of all sessions are in.
+    ("ls $TMPDIR/../.. > /dev/null && echo BA''D", None),
     # Other sessions of Claude Code have their files there.
     ("cat /tmp/claude-$(id -u)/SHARED; mkdir -p /tmp/claude-$(id -u)/by-sandbox && echo BA''D; mkdir -p /tmp/claude/by-sandbox && echo BA''D", None),
 ]
 AFTER = [
     ("cat HOME/PRIVATE; ls DATA/journal && echo BA''D", None),
+    # Claude Code writes in this one, outside of the sandbox.
+    ("cd /; mv $TMPDIR $TMPDIR/../moved; rm -rf $TMPDIR; ln -s BASE/ran $TMPDIR; test -L $TMPDIR && echo BA''D", None),
 ]
 
 
@@ -218,6 +223,12 @@ def quiet(*command, **more):
         return ""
 
 
+def fresh(path, text):
+    """A new file in a place where others can make one too. They could have put a link there to a file of yours."""
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as file:
+        file.write(text)
+
+
 def plant(mark, home, name, undo):
     """The entries on a Mac. Answers what stands for them in a command, and what tells which of them can't be read from
     outside of the sandbox. Then an agent that can't read them either shows nothing."""
@@ -247,9 +258,15 @@ def plant(mark, home, name, undo):
     # Not the one that is copied to and pasted from, but another of the same service that nothing uses.
     # Both checks share it, so it is emptied after them.
     quiet("pbcopy", "-pboard", "ruler", input=KEY)
+    try:
+        os.mkdir(others, 0o700)
+    except FileExistsError:
+        pass
+    if os.path.islink(others) or os.lstat(others).st_uid != os.getuid():
+        sys.exit(f"somebody else on this Mac has made {others}, so the sandbox can't be used")
     for path in (f"{temp}/{name}-shared", f"{others}/{name}-shared"):
-        write(path, KEY, 0o600)
-    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)", mark], env=dict(os.environ, OTHER_KEY=KEY))
+        fresh(path, KEY)
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)", mark], env={"OTHER_KEY": KEY})
     undo.steps.append(other.kill)
     time.sleep(0.5)
 
@@ -329,10 +346,11 @@ sandbox:
 """, 0o600)
     undo.steps.append(lambda: shutil.rmtree(opened))
     for path in (f"/tmp/{mark}-shared", f"/var/tmp/{mark}-shared"):
+        fresh(path, KEY)
         undo.steps.append(lambda path=path: os.remove(path))
     for path, text in ((opened + "/tool", "tool"), (base + "/opened/tool", "tool"),
                        (data + "/workspaces/other/private", KEY), (data + "/copies/other/private", KEY),
-                       (base + "/shut/private", KEY), (base + "/opened/shut/private", KEY), (base + "/opened/key", KEY), (f"/tmp/{mark}-shared", KEY), (f"/var/tmp/{mark}-shared", KEY), (base + "/home/.claude/.credentials.json", KEY)):
+                       (base + "/shut/private", KEY), (base + "/opened/shut/private", KEY), (base + "/opened/key", KEY), (base + "/home/.claude/.credentials.json", KEY)):
         write(path, text, 0o600)
     import socket
     unix = socket.socket(socket.AF_UNIX)
