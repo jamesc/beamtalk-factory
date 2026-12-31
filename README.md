@@ -2416,7 +2416,8 @@ shows only with the first task.
 - **The assignee** only if `assignee` names a person, by mail address or by name as in Linear, and only on an issue that nobody has. An
   agent can't propose one. A duplicate gets neither a priority nor an assignee.
 - **What `labels` is for:** the exit check [`issue`](docs/definition.md#checking-the-issue) can want one label for `size`. How your tracker
-  keeps the sizes stands here, so the definition fits any tracker. A name without an entry is the group with that name. For a tracker without a field for priorities,
+  keeps the sizes stands here, so the definition fits any tracker. A name without an entry is the group with that name. If the definition
+  [describes its labels itself](docs/definition.md#the-labels-of-the-issue), an entry here can only leave out some of them. For a tracker without a field for priorities,
   `priority` can have such an entry too; the priority is then a label.
 - **What Linear didn't take** is said. After a change the service reads the issue again and compares.
 - **A duplicate** is marked, and so closed, only after your yes at the gate: `yes`, `approved` or an answer that the gate
@@ -2861,7 +2862,7 @@ changed. What is different on GitLab:
 - **A status that closes the work item** is never set, nor is one of the category *Triage*. Labels for the status close nothing.
 - **Labels** have to be there already, in the project or in a group around it. Willow creates none.
 - **Scoped labels** are a group: `size` in the check [`issue`](docs/definition.md#checking-the-issue) means `size::S`, `size::M` and so on, without an entry here.
-- **An agent can propose any other label** that is there, and take one away. If a label starts something outside of Willow, such as a deployment or a bot, don't use `update: true`
+- **An agent can propose any other label** that is there, and take one away, unless the definition says [which ones](docs/definition.md#the-labels-of-the-issue). If a label starts something outside of Willow, such as a deployment or a bot, don't use `update: true`
   for that project, or have a person say yes before the way with `updateIssue`. Labels that start tasks of Willow are never touched.
 - **The names of the labels** that the token can see, those of the groups around the project too, are shown to the agents.
 - **A label of a group stays** unless the proposal takes it away, also if a new status or priority would push it out.
