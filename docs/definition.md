@@ -389,7 +389,7 @@ Nothing is pushed, and the task goes on with the stage that sent the work back, 
 The agent is told how the pull request stood last: pipeline, reviews, open threads and approvals.
 
 `checkAs` says what Willow looks at. Then the foreman compares the result with the task, and `foremanAlsoChecks` is one more question
-for it. The exit checks come after that.
+for it. The exit checks come after that. With a result that has `returnsFindings: true` no command runs: the work goes back at once.
 
 | `checkAs` | Willow looks whether |
 |---|---|
