@@ -34,7 +34,7 @@ them, so that you find one from the other.
 | saves the plan | what Willow does with an approved plan at the work item or issue: in GitLab's own field for an agent's plan, or as a comment. Where it is saved is on the page of the plan. *Details* only says if that failed: *Not saved on #62: …* | `plan` below `issues` |
 | status of an issue on GitHub | GitHub's own status, or else only *open* and *closed* | |
 | status of a work item | GitLab's own status, or the label that stands for it, or else only *open* and *closed* | `status` below `labels` |
-| *has the status Planning now*, *is not set*, *leaves it alone for the rest of this task*, *has the status Backlog again, as before this task* | what came of the status that a stage gives the issue. Say *someone has changed*, as Willow doesn't know who | `status` of a stage, `StatusSet` |
+| *has the status Planning now*, *is not set*, *stays in Blocked: ann moved it there*, *has the status Backlog again, as before this task* | what came of the status that a stage gives the issue. Say *someone* if the tracker doesn't say who | `status` of a stage, `StatusSet` |
 | merge request | what GitLab calls a pull request, written `group/project!35`. The address of one is shown as a link with its number, `!41`, or `#7` for a pull request, and the whole address where the pointer rests | `items`, `pull` |
 | *who may not write to the project* | somebody without the role Developer or a higher one there. Their comments are left out, and their other texts are marked | `about` |
 | priority | how urgent an issue is, by the tracker's own names: *Urgent*, *High*, *Medium*, *Low*, or *none* | `priority` |
