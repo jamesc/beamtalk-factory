@@ -242,7 +242,8 @@ has a part in it.
   On GitHub they are *Draft*, *Backlog*, *Todo*, *In progress* and *In review*, or [labels](../README.md#a-task-about-an-issue-on-github) where the repository has no status.
 - **If the work goes back**, from `verify` to `build`, the issue is *In progress* again.
 - **A stage without `status`** leaves the status as it is. A part without one has that of the stage around it. A skipped stage sets nothing.
-- **If somebody changes the status** while the task runs, or closes the issue, Willow leaves it alone for the rest of the task. The task's page says so.
+- **If somebody changes the status** while the task runs, or closes the issue, Willow leaves it alone for the rest of the task. The task's page says so,
+  and who it was. With GitLab's own status it only says *someone*.
   If it is the very status that the next stage names, Willow can't tell that from its own change and goes on.
 - **If the task is cancelled**, or you end it at an approval or by a no to the push, the issue gets the status back that it had before. That too only
   if nobody has changed it since.
