@@ -1925,7 +1925,7 @@ push:
 **`resolve`** has the service write into each thread what the agent says about it. It then resolves the thread if the agent says that it did what was asked for, a newer
 commit is pushed, and only bots have written there. Where the definition has a foreman look at the agent's result, the foreman compares that with the changes first. All other threads stay open: those of
 people, unless `resolvePeople` is true as well, those that the agent didn't do anything about, with its reason, and those that it said nothing about. A thread also stays open if anybody at all has written there or changed a comment since the agent got it, and if somebody opens it again after the
-service has resolved it. What the agent says goes out in one quoted line without links, pictures or names that would be called. If a key that the service knows is in it, the text is left out.
+service has resolved it. What the agent says goes out in one quoted line without links, pictures or names that would be called. If a key that the service knows is in it, the text is left out. If the host doesn't resolve a thread after the answer, the service tries it again at the next look. After a restart in between it can't tell such a thread from one that somebody has opened again, and leaves it to you.
 
 **`requestReview`** is about [`from`](docs/definition.md#a-review-that-has-to-come) in the definition, and about a bot in `bots` that has asked for changes. A review by a bot can cost credits. With `allow` Willow asks for it, at most twice for each commit. With `ask`
 the task needs you and says whom to ask. With `off`, the default, the bot has to begin by itself.
