@@ -128,7 +128,7 @@ them, so that you find one from the other.
 | Limit reached | it has used its tokens | `held`, with `budget` as `held` |
 | Working on it, in *Details* *Working on build: code*; *In progress* for the group | an agent or a check is running | `running` |
 | Waiting, and why | *Waiting for the pipeline of !41, for 3 min*, *Waiting for Duo's review of !41*, *Waiting for 1 approval on GitLab*, *Waiting for a free place: 1 other task runs*, *Waiting for another check*, *Goes on in 3 h: token limit* | `waiting`, `queued` |
-| No new tasks, and why | no task starts by itself, for a reason such as *paused by ann*, *the token limit for all tasks is reached*, *3 tasks in a row failed or got stuck* or *5 tasks need you*. Open tasks continue, and a person can start one anyway | `newTasks` |
+| No new tasks, and why | no task starts by itself, for a reason such as *paused by ann*, *the token limit for all tasks is reached*, *3 tasks in a row failed or got stuck*, *5 tasks need you* or *main of example/shop is red*. Open tasks continue, and a person can start one anyway | `newTasks` |
 | No status | the service doesn't answer for it | `silent` |
 | Being cancelled | | `cancelling` |
 | Done, Failed, Cancelled; *Finished* for the group | it is over. *Merged* in place of *Done* on Home if the service saw its pull request merged | `completed`, `failed`, `cancelled` |
