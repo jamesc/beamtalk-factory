@@ -21,7 +21,14 @@ typed Actor subclass: TrackerJob
     self stop
     {#none}
 
+  /// With a `StatusOrder` they always have a `StatusOutcome`.
   outputsOf: whole :: TrackerStep order: order :: IssueOrder -> Dictionary =>
+    outputs := self allOutputsOf: whole order: order
+    (order status isNil or: [outputs includesKey: "status"]) ifTrue: [^outputs]
+    result := (outputs includesKey: "issue") ifTrue: [#missing] ifFalse: [#nothing]
+    outputs at: "status" put: (StatusOutcome new: #{#result => result}) data
+
+  allOutputsOf: whole :: TrackerStep order: order :: IssueOrder -> Dictionary =>
     why := order nothing
     why isNil ifFalse: [^TrackerReport nothing: why]
     issue := order issue ifNil: [^TrackerReport nothing: "the task has no issue"]
@@ -38,14 +45,23 @@ typed Actor subclass: TrackerJob
     ]
     mask := step maskWith: token
     waits := step waits
+    // A write whose answer got lost. Reading the issue again tells what became of it.
+    lost :: TrackerReport | Nil := nil
     [true] whileTrue: [
       done := self try: order for: issue by: step token: token mask: mask report: report
       done match: [
-        Result ok: r :: TrackerReport -> ^(r maskedBy: mask) outputs;
+        Result ok: r :: TrackerReport -> [
+          status := r status
+          (status notNil and: [status result =:= #unsure and: [waits isNotEmpty]])
+            ifFalse: [^(r maskedBy: mask) outputs]
+          lost := r
+          Timer sleep: waits first
+          waits := waits rest
+        ] value;
         Result error: e :: Exception -> [
           said := e hint ifNil: [e message]
           (e kind =:= #resource_error and: [waits isNotEmpty])
-            ifFalse: [^((report without: said) maskedBy: mask) outputs]
+            ifFalse: [^((lost ifNil: [report without: said]) maskedBy: mask) outputs]
           Timer sleep: waits first
           waits := waits rest
         ] value
@@ -68,6 +84,9 @@ typed Actor subclass: TrackerJob
         )
       ]
       here := report withUrl: found url
+      status := order status
+      status isNil
+        ifFalse: [^Result ok: (self set: status on: found by: step token: token report: here)]
       found isClosed ifTrue: [^Result ok: (self leave: found as: order report: here)]
       plan := order plan
       Result
@@ -116,6 +135,81 @@ typed Actor subclass: TrackerJob
             now leaving: "it is not marked as a duplicate of {other}, since nobody has said yes to that"
           ]
       ]
+
+  // --- The status for a stage ---
+
+  /// It is written only if nobody else has changed it since the service first looked.
+  set: order :: StatusOrder
+      on: issue :: TrackedIssue
+      by: step :: TrackerStep
+      token: token :: String
+      report: report :: TrackerReport -> TrackerReport =>
+    now := issue status
+    status := order on: issue
+    outcome := StatusOutcome new: #{#now => now, #wanted => status}
+    said := [:result :: StatusResult | report withStatus: (outcome withResult: result)]
+    issue isClosed ifTrue: [
+      ^(said value: #closed) without: "the issue is closed ({now name}), so its status stays"
+    ]
+    // Whether somebody else has touched it, or a write of the service was not recorded.
+    isOther := order before notNil and: [(order mayReplace: now) not]
+    (status notNil and: [status id =:= now id]) ifTrue: [
+      ^(isOther and: [order isBack not])
+        ifTrue: [(said value: #set) with: "the status {now name}"]
+        ifFalse: [(said value: #kept) leaving: "the status is {now name} already"]
+    ]
+    isOther ifTrue: [
+      ^(said value: #changed)
+        without: "the status is {now name} now. Someone has changed it, so it stays"
+    ]
+    status isNil ifTrue: [
+      names := (issue open collect: [:s :: TrackedStatus | s name]) join: ", "
+      ^(said value: #missing)
+        without: "there is no status '{order wanted}' that the service could set; there are {names}"
+    ]
+    order before isNil ifTrue: [^said value: #seen]
+    change := (IssueChange new setting: status on: issue by: step) keepingGroupsOf: issue
+    change isNothing ifTrue: [^(said value: #missing) withFailed: report failed ++ change failed]
+    (step tracker change: issue by: change token: token) match: [
+      Result ok: why ->
+        self lookAt: outcome of: issue but: why by: step token: token report: report;
+      Result error: e :: Exception ->
+        e kind =:= #resource_error
+          ifTrue: [
+            (said value: #unsure)
+              unsure: "whether the status is {status name} now: {e hint ifNil: [e message]}"
+          ]
+          ifFalse: [e signal]
+    ]
+
+  /// What the issue has after a write; `why` is what the tracker said against it, or nil.
+  lookAt: outcome :: StatusOutcome
+      of: issue :: TrackedIssue
+      but: why :: String | Nil
+      by: step :: TrackerStep
+      token: token :: String
+      report: report :: TrackerReport -> TrackerReport =>
+    wanted := outcome wanted ifNil: [issue status]
+    before := issue status
+    (self read: issue by: step token: token) match: [
+      Result error: e :: Exception ->
+        (report withStatus: (outcome withResult: #unsure)) unsure: "whether the status is {wanted name} now, as the issue can't be read again: {e hint ifNil: [e message]}";
+      Result ok: after -> [
+        now := after status
+        said := [:result :: StatusResult |
+          report withStatus: (outcome withResult: result |> withNow: now)
+        ]
+        now id =:= wanted id
+          ifTrue: [^(said value: #set) with: "the status: {before name} -> {wanted name}"]
+        now id =:= before id ifTrue: [
+          ^(said value: #missing) without: (why
+            ifNil: ["the status {wanted name} was written, but it is still {now name}"]
+          )
+        ]
+        (said value: #changed)
+          without: "the status is {now name} now. Someone has changed it, so it stays"
+      ] value
+    ]
 
   /// The status, the labels, the priority and the assignee in one go.
   write: p :: IssueProposal
