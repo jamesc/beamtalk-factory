@@ -1,0 +1,168 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+TestCase subclass: SandboxSectionTest
+
+  parse: lines => PermissionsFile parse: (lines join: "\n")
+
+  /// What is wrong with a file that has `lines` in its part `sandbox`.
+  problems: lines =>
+    found := self parse: #("sandbox:") ++ (lines collect: [:line | "  " ++ line])
+    found isOk ifTrue: [self fail: "accepted: {lines join: "|"}"]
+    found error
+
+  testWithoutAWordNobodyIsInIt =>
+    p := (self parse: #("default:", "  level: edit", "workers:", "  a:", "    level: read")) unwrap
+    self assert: p default sandbox isNil
+    self assert: (p for: "a") sandbox isNil
+    // The lists alone put nobody in.
+    lists := (self parse: #("sandbox:", "  hosts: [registry.npmjs.org]")) unwrap
+    self assert: lists default sandbox isNil
+
+  testOneWorkerIsInItWithTheListsForAll =>
+    p := (self parse: #(
+      "workers:", "  coder:", "    level: edit", "    sandbox: true", "  other:", "    level: edit",
+      "sandbox:", "  hosts: [Registry.npmjs.org, ""*.pythonhosted.org""]", "  reads: [/opt/tools/]",
+      "  variables: [CARGO_HOME]"
+    )
+    ) unwrap
+    own := (p for: "coder") sandbox
+    self assert: own hosts sort equals: #("*.pythonhosted.org", "registry.npmjs.org")
+    self assert: own reads equals: #("/opt/tools")
+    self assert: own variables equals: #("CARGO_HOME")
+    self assert: (p for: "other") sandbox isNil
+    self assert: p default sandbox isNil
+
+  testForAllIsEverybodyWhoDoesNotSayNoAndCanHaveIt =>
+    p := (self parse: #(
+      "default:", "  level: edit", "workers:", "  coder:", "    level: commands",
+      "    commands: [just test]", "  other:", "    level: edit", "    sandbox: false", "  boss:",
+      "    level: all", "sandbox:", "  forAll: true"
+    )
+    ) unwrap
+    self assert: p default sandbox notNil
+    self assert: (p for: "coder") sandbox notNil
+    self assert: (p for: "other") sandbox isNil
+    self assert: (p for: "boss") sandbox isNil
+    // Whom the service gives a task of such a worker is in it too, if it only reads.
+    self assert: (p like: "boss" with: AgentPermission read) sandbox notNil
+    self assert: (p like: "coder" with: AgentPermission readOffline) sandbox notNil
+    self assert: (p like: "coder" with: AgentPermission readOffline) offline
+    self assert: (p like: "other" with: AgentPermission read) sandbox isNil
+
+  testWhoCanDoEverythingHasNone =>
+    found := (self parse: #("workers:", "  a:", "    level: all", "    sandbox: true")) error
+    self assert: ((found join: "") includesSubstring: "worker 'a' has 'sandbox: true'")
+    self assert: (self parse: #("default:", "  level: all", "  sandbox: false")) isOk
+
+  testAWordThatIsNeitherYesNorNoIsAProblem =>
+    self
+      assert: (self parse: #("default:", "  level: edit", "  sandbox: planted")) error
+      equals: #("the 'sandbox' of 'default' must be true or false")
+    self
+      assert: (self problems: #("forAll: planted"))
+      equals: #("'forAll' of 'sandbox' must be true or false")
+
+  /// Whatever is written there, a problem doesn't quote it.
+  testWhatIsNoHostIsRefused =>
+    #(
+      "planted", "127.0.0.1", "planted.local", "https://planted.org", "planted.org:443", "*.org",
+      "*", "10.0.0.7", "[::1]", "*planted.org", "a.*.planted.org", "planted.org/x", "localhost",
+      "metadata.google.internal", "planted.org."
+    )
+      do: [:host |
+        found := (self problems: #("hosts: [""{host}""]")) join: ""
+        self assert: (found includesSubstring: "entry 1 of 'hosts'")
+        self deny: (found includesSubstring: "planted")
+      ]
+    self assert: ((self problems: #("hosts: planted")) first includesSubstring: "must be a list")
+
+  testNoHostThatCodeIsPushedToCanBeOnTheList =>
+    #("github.com", "GitHub.com", "api.github.com", "*.github.com", "gitlab.com", "*.gitlab.com")
+      do: [:host |
+        self
+          assert: ((self problems: #("hosts: [example.org, ""{host}""]")) join: "")
+          equals: "entry 2 of 'hosts' of 'sandbox' is a host that code is pushed to, or a pattern that fits one. Only the service pushes, so agents don't reach it"
+      ]
+    #("gitlab.example.com", "code.example.net", "*.example.net") do: [:host |
+      found := self parse: #(
+        "codeForges:",
+        "  gitlab.example.com:",
+        "    type: gitlab",
+        "    url: https://code.example.net:8443/gitlab",
+        "sandbox:",
+        "  hosts: [""{host}""]"
+      )
+      self assert: found isError
+    ]
+    self assert: (self parse: #("sandbox:", "  hosts: [raw.githubusercontent.com]")) isOk
+
+  testAPlaceIsNeitherTheHomeDirectoryNorWhereKeysAre =>
+    home := System getEnv: "HOME"
+    #("/", home, "{home}/", "~/.ssh", "~/.config/gh", "~/.claude", "~/.beamtalk/workspaces/x")
+      do: [:path |
+        self assert: ((self problems: #("reads: [""{path}""]")) first
+          startsWith: "entry 1 of 'reads' of 'sandbox' can't be used"
+        )
+      ]
+    #("planted", "~", "../planted", "~planted/x", "/a/../planted", "/planted/*", "/planted[1]")
+      do: [:path |
+        found := (self problems: #("reads: [""{path}""]")) join: ""
+        self deny: (found includesSubstring: "planted")
+      ]
+    p := (self parse: #("sandbox:", "  reads: [~/.cargo, /opt/tools]")) unwrap
+    self assert: p sandbox reads sort equals: #("/opt/tools", "{home}/.cargo") sort
+
+  /// Next to the logins that are known there can be others.
+  testADirectoryOfManyProgramsIsOpenedInPartsOnly =>
+    #("~/.config", "~/.local", "~/.local/share", "~/.cache") do: [:path |
+      self
+        assert: ((self problems: #("reads: [""{path}""]")) first includesSubstring: "many programs")
+    ]
+    self assert: (self parse: #("sandbox:", "  reads: [~/.config/mise, ~/.local/share/mise]")) isOk
+
+  testMorePlacesCanBeClosed =>
+    p := (self parse: #("sandbox:", "  closed: [/srv/other-app/, ~/x]")) unwrap
+    home := System getEnv: "HOME"
+    self assert: p sandbox closed sort equals: #("/srv/other-app", "{home}/x") sort
+    #("/", "/etc", "/usr") do: [:path |
+      self assert: ((self problems: #("closed: [""{path}""]")) first
+        includesSubstring: "without it no program starts"
+      )
+    ]
+    self assert: ((self problems: #("closed: [planted]")) first
+      includesSubstring: "entry 1 of 'closed'"
+    )
+
+  /// `FactorySettings` and the list of factories ask this, as they know the places.
+  testAPlaceOfTheServiceIsNotOpened =>
+    p := (self parse: #("sandbox:", "  reads: [/opt/tools, /srv/factory/data/x]")) unwrap
+    self
+      assert: (p openingNothingIn: #{"FACTORY_DATA, where the agents work" => "/srv/factory/data"}
+      ) error
+      equals: #("entry 2 of 'reads' of 'sandbox' is inside FACTORY_DATA, where the agents work")
+    self assert: (p openingNothingIn: #{"it" => "/srv/other"}) isOk
+
+  testNoCommandGetsAKeyOfTheService =>
+    #("ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "SSH_AUTH_SOCK", PhoneKey variable)
+      do: [:name |
+        self
+          assert: (self problems: #("variables: [{name}]"))
+          equals: #(
+            "'variables' of 'sandbox' names a key of the service or of Claude Code, which no command may have"
+          )
+      ]
+    found := self parse: #(
+      "push:", "  acme/app:", "    token: PUSH_KEY", "sandbox:", "  variables: [PUSH_KEY]"
+    )
+    self assert: found isError
+    self assert: ((self problems: #("variables: [a-b]")) first includesSubstring: "a list of names")
+
+  testAKeyThatItDoesNotHaveIsNamed =>
+    self assert: ((self problems: #("host: [example.org]")) first includesSubstring: "'host'")
+
+  testItIsNotForContainers =>
+    lines := #("default:", "  level: edit", "  sandbox: true", "containers:", "  image: x")
+    found := PermissionsFile parse: (lines join: "\n") unfinished: true
+    self assert: found isError
+    self assert: ((found error join: "") includesSubstring: "'sandbox' and 'containers'")
