@@ -69,7 +69,8 @@ A later stage waits for the merge request, and there Willow marks it as ready.
 | `idle` (the normal end in the trial) or `finished`, with a new commit | ready to be checked |
 | the same without a new commit, which GitLab documents as possible [4] | not done: the task needs you |
 | `failed`, `stopped` | failed or cancelled: you choose between a new session and ending the task |
-| waiting for input or an approval | a question: you answer it on GitLab. Should be rare, as the first version starts the flow with "don't ask" [1] |
+| waiting for input | a question: you answer it in Willow or on GitLab. Should be rare, as Willow starts the flow with "don't ask" [1] |
+| waiting for an approval | the task needs you: you give the approval on GitLab |
 | anything else | the task needs you |
 
 **Sending something back.** Failed checks, findings and review comments go to the same session, which adds to the same merge request (trial). A message has at most 2,000 characters, and the REST call for it is still an
