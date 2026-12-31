@@ -1920,12 +1920,17 @@ push:
     rerun: false                   # true: run a job again, once, if none of its own steps began
     requestReview: off             # allow: ask a bot for a review that the definition waits for
     # requestReviewWith: REVIEW_TOKEN  # ask with this key and not with `token`
+    reviewers: [ann]               # who is added as reviewer once only an approval is missing; none by default
 ```
 
 **`resolve`** has the service write into each thread what the agent says about it. It then resolves the thread if the agent says that it did what was asked for, a newer
 commit is pushed, and only bots have written there. Where the definition has a foreman look at the agent's result, the foreman compares that with the changes first. All other threads stay open: those of
 people, unless `resolvePeople` is true as well, those that the agent didn't do anything about, with its reason, and those that it said nothing about. A thread also stays open if anybody at all has written there or changed a comment since the agent got it, and if somebody opens it again after the
 service has resolved it. What the agent says goes out in one quoted line without links, pictures or names that would be called. If a key that the service knows is in it, the text is left out. If the host doesn't resolve a thread after the answer, the service tries it again at the next look. After a restart in between it can't tell such a thread from one that somebody has opened again, and leaves it to you.
+
+**`reviewers`** are the logins of people, not of groups. Willow adds them when a stage waits for `host-approvals`, or on GitLab for the pipeline, the review and `no-conflict` in one entry, and only an approval by the rules of GitHub or GitLab is missing, once for each commit.
+If the definition has several entries, one with `host-approvals` has to come after those for the pipeline and the review, or people are asked too early. Whoever has already said something about that commit, is asked already, or has an approval that GitLab still counts, isn't asked. If the host
+refuses it, the task's page says why and the task goes on waiting. On GitLab it is the comment `/request_review @ann`, for which the account of `token` needs the role Developer; after a restart of the service it can come once more.
 
 **`requestReview`** is about [`from`](docs/definition.md#a-review-that-has-to-come) in the definition, and about a bot in `bots` that has asked for changes. A review by a bot can cost credits. With `allow` Willow asks for it, at most twice for each commit. With `ask`
 the task needs you and says whom to ask. With `off`, the default, the bot has to begin by itself.
@@ -1935,7 +1940,7 @@ bot in `bots` that is in `from` or has asked for changes. All else stays with `t
 stand in. Without this line Willow asks with `token`. On GitLab you need it if `token` belongs to a project or a group, see [below](#a-key-for-asking-for-reviews-on-gitlab). On GitHub you don't: there a
 [bot can ask Copilot too](https://docs.github.com/en/copilot/concepts/agents/code-review), and the review is billed to the organization then. With the key of a person it is billed for that person.
 
-Without the last three the service only reads. **A fine-grained token** needs, besides what the push needs, read
+Without `resolve`, `rerun`, `requestReview` and `reviewers` the service only reads. **A fine-grained token** needs, besides what the push needs, read
 access to `Actions` and `Commit statuses`, and write access to `Actions` for `rerun`. GitHub has no
 permission for such a token to read the checks of other apps than its own Actions in a private repository. If one of
 those is required, it looks as if it had never begun: then use a classic token, or don't wait for green. If
