@@ -126,7 +126,7 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
     });
     const without = places();
     for (const [e, place, inner] of back.reverse()) { place.replaceWith(e); e.append(...inner); }
-    return seen.filter((e, n) => with_[n] !== without[n]).map((e) => e.outerHTML.slice(0, 80));
+    return seen.filter((e, n) => with_[n] !== without[n]).map((e) => { const n = seen.indexOf(e); return `${with_[n]} -> ${without[n]} ${e.outerHTML.slice(0, 80)}`; });
   });
   check("it looks as without the switch", moved.length === 0, moved.slice(0, 3).join("\n"));
 
