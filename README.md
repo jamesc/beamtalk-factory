@@ -2701,7 +2701,9 @@ changed. What is different on GitLab:
 - **The priority** needs an entry `priority` under `labels`. The Setup page says which labels are the status.
 - **The assignee** has to be a member of the project or of a group around it.
 - **Labels and status are two requests** if the status is GitLab's own. If GitLab refuses the second one, the labels are changed all the same, and the page says what is missing.
-- **Not yet:** marking a work item as a duplicate, and all of this for a work item that Willow creates during the task's first stage. A later stage can propose changes for that.
+- **A duplicate** is marked, and so closed, only after your yes, [as with Linear](#writing-to-the-tasks-issue). The original is a work item on the same GitLab that the token can
+  read, also in another project. A confidential one needs `confidential: true`. Willow writes a comment with GitLab's command `/duplicate`, as GitLab has no other way.
+- **Not yet:** all of this for a work item that Willow creates during the task's first stage. A later stage can propose changes for that.
 - **Not tried with the real GitLab:** GitLab calls its interface for the status an experiment.
 
 ##### Merge requests

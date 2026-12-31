@@ -80,12 +80,14 @@ typed Value subclass: GitLabIssues
         ifTrue: [(self no: (GitLabItem secretOf: key)) unwrap]
       {status, open} := (self statusOf: number with: token) of: item
       people := ForgeJson listAt: #("assignees") in: item
+      isClosed := (ForgeJson text: "state" in: item) =/= "opened"
       TrackedIssue new: #{
         #key => key,
         #id => number asString,
         #url => "{self.lab url}/{self.path}/-/issues/{number}",
         #status => status,
-        #isClosed => (ForgeJson text: "state" in: item) =/= "opened",
+        #isClosed => isClosed,
+        #duplicateOf => (isClosed ifTrue: [self originalOf: item token: token] ifFalse: [#()]),
         #open => open,
         #labels => ((ForgeJson listAt: #("labels") in: item)
           collect: [:l :: JsonValue | GitLabLabels named: "{l}"]
@@ -206,10 +208,73 @@ typed Value subclass: GitLabIssues
       nil
     ]
 
-  mark: _issue :: TrackedIssue
-      duplicateOf: _other :: String
-      token: _token :: String -> Result(String, Exception) =>
-    self no: "work items on GitLab can't be marked as duplicates yet"
+  /// GitLab does that only by a comment with a command, which it carries out at once and doesn't
+  /// keep. An answer that gets lost is of no harm: the job looks at the work item again, and
+  /// then it is closed.
+  mark: issue :: TrackedIssue
+      duplicateOf: other :: String
+      token: token :: String -> Result(String, Exception) =>
+    self ask: [
+      number := issue id asInteger
+      // The name becomes part of a command, so it is taken apart first.
+      original := (HostItem named: other)
+        ifNil: [(self no: "'{other}' is not the name of a work item") unwrap]
+      (original isPull not and: [original host =:= self.lab host])
+        ifFalse: [(self no: "{other} is no work item on {self.lab host}") unwrap]
+      command := "/duplicate {(self checked: original token: token) label}"
+      now := (self.lab api ask: #get path: (self at: number) body: "" token: token) unwrap
+      isSecret := (ForgeJson at: #("confidential") in: now) =:= true and: [self.confidential not]
+      ((ForgeJson text: "state" in: now) =:= "opened" and: [isSecret not]) ifFalse: [
+        (self.lab api
+          failed: #resource_error
+          because: "someone changed the work item just now, so nothing is written"
+        ) unwrap
+      ]
+      body := Json generate: #{"body" => command}
+      (self.lab api ask: #post path: "{self at: number}/notes" body: body token: token) unwrap
+      after := (self issue: issue key mark: "" token: token) unwrap
+      isDone := after isClosed
+        and: [after duplicateOf anySatisfy: [:k :: String | k lowercase =:= other lowercase]]
+      isDone ifFalse: [
+        (self no: "GitLab took the request to mark it as a duplicate of {other}, but doesn't show it as one"
+        ) unwrap
+      ]
+      after status name
+    ]
+
+  /// `other`. An error if it isn't there, or is confidential and the operator doesn't allow those.
+  checked: other :: HostItem token: token :: String -> HostItem =>
+    path := "{self.lab projectAt: other path}/issues/{other number}"
+    item := (self.lab api ask: #get path: path body: "" token: token) match: [
+      Result ok: found -> found;
+      Result error: e ->
+        (ForgeApi is: 404 in: e)
+          ifFalse: [e signal]
+          ifTrue: [
+            (self no: "GitLab has no work item {other name} that this token can read") unwrap
+          ]
+    ]
+    (ForgeJson at: #("iid") in: item) =:= other number ifFalse: [self.lab api unreadable unwrap]
+    ((ForgeJson at: #("confidential") in: item) =:= true and: [self.confidential not])
+      ifTrue: [(self no: (GitLabItem secretOf: other name)) unwrap]
+    other
+
+  /// The one that GitLab closed `item` as a duplicate of. It says that by an address with the
+  /// number of the project.
+  originalOf: item :: JsonValue token: token :: String -> List(String) =>
+    link := ForgeJson text: "closed_as_duplicate_of" in: (ForgeJson at: #("_links") in: item)
+    parts := link allMatches: "/projects/[1-9][0-9]*/issues/[1-9][0-9]*\\z"
+    parts isEmpty ifTrue: [^#()]
+    (self.lab api ask: #get path: parts first body: "" token: token) match: [
+      Result ok: other -> [
+        full := ForgeJson text: "full" in: (ForgeJson at: #("references") in: other)
+        (HostItem named: "{self.lab host}:{full}") match: [
+          found :: HostItem -> #(found name);
+          _ -> #()
+        ]
+      ] value;
+      Result error: e -> (ForgeApi is: 404 in: e) ifTrue: [#()] ifFalse: [e signal]
+    ]
 
   comment: _text :: String
       on: _issue :: TrackedIssue
