@@ -22,3 +22,8 @@ Each on a computer and a phone: `home` (which task a question is about), `tasks`
 ## 4-look-now
 
 A task that waits for its merge request: when the service looked last, when it looks again, and *Look now*. The names and the times were put in afterwards.
+
+## 5-plan-row
+
+The row *Plan* in Details, each on a computer and a phone, with made-up tasks: `1-waits` (a plan that waits), `2-saved` (approved and saved at the work item),
+`3-skipped` (left out, with the reason) and `4-no-work-item`. `5-plan-waits` and `6-plan-saved` are the page that the link goes to; the second one lists an earlier plan.
