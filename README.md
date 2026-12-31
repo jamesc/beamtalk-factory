@@ -424,7 +424,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   only one of them can stand. **Update a running factory before its definition changes over.** One from before `x-willow` doesn't refuse
   the new key: it ignores it without a word, and with it all entry and exit checks, the wait for the
   pull request and what is written to the issue. So load the new build first, then enter `willow check`. It has to have a line such as
-  `x-beamtalk, 1 entry check, 2 exit checks, pull request green at 1 stage` below that of the definition; without such a line the factory is still the old one. Then
+  `x-beamtalk, 1 entry check, 3 exit checks (2 run by Willow, 1 on GitHub or GitLab)` below that of the definition; without such a line the factory is still the old one. Then
   change the key, and look again: now it says `x-willow`, with the same numbers. The log has the same line at the start and
   after each change of the definition. Go back to an older build only after the definition has the old key again.
 - **When a new build needs a restart.** After a `git pull`, `:sync` is enough, except
@@ -3418,7 +3418,7 @@ Above the tabs, whichever is open, the page shows
 *Stages* shows what the definition says it is for, and
 
 - **the stages** of a task: who does each, its *Instructions*, *Input* and *Output*, the *Entry checks* (`entryChecks`, before the work begins)
-  and *Exit checks* (`exitChecks`, when its work is done) with what follows if one fails, the *Questions* that it may ask you, what it *Waits for*, the *Approval* that it always asks for, and what comes *Next*. A stage whose agent gives
+  and *Exit checks* (all that has to be right before the task moves on, in its order) with what follows if something isn't, the *Questions* that it may ask you, the *Approval* that Willow always asks for, and what comes *Next*. A stage whose agent gives
   *Results* has those in place of *Next*, each with where it leads. A stage with parts shows their order, and each way that doesn't lead
   to the next part. The repository of a check is named if the definition has more than one. A text with a line at its side is
   quoted from the definition, and most of those are written for the agent.

@@ -41,10 +41,30 @@ This is also their order in time. A stage has only those that it needs.
 | Entry checks | `entryChecks` | Commands that have to pass before the work begins. If one fails, the agent finds out why first. |
 | Work | `worker`, `prompt` | The agent does what the prompt says. `outputs` says what it hands on. |
 | Questions | `gates` with `when` | The agent asks you if it finds that the `when` is so. |
-| Exit checks | `exitChecks` | What has to pass before the task moves on. |
-| Approval | `approvals` | You are always asked, after everything else, whether the task may go on. |
+| Exit checks | `checkAs`, `exitChecks` | All that has to be right before the task moves on: [who checks what](#exit-checks-and-approval). |
+| Approval | `approvals` | Willow always asks you, after everything else, whether the task may go on. |
 
 `to` says where the task goes next. `end` ends it.
+
+### Exit checks and approval
+
+Before a task leaves a stage, these are looked at one after the other. The pages show them as one list, *Exit checks*:
+
+| Who | What has to be right | Key |
+|---|---|---|
+| the foreman | the agent's result, after Willow has looked at what needs no judgement | `checkAs`; `foremanAlsoChecks` adds a question |
+| a command | it passes | `run` under `exitChecks` |
+| Willow | the issue, or the titles of the commits | `issue` and `commits` under `exitChecks` |
+| GitHub or GitLab | the pipeline, conflicts, reviews, approvals and other rules of the host | [`waitFor`](#what-the-pull-request-has-to-have) under `exitChecks` |
+
+The commands always run before the waits, wherever they stand in the file. Among themselves both keep the order of the file.
+
+**An approval on GitHub or GitLab is an exit check,** like the pipeline: the rules of the project say who has to approve and how many, and Willow only looks
+whether it is there. The same holds for a review by a person that a stage waits for.
+
+**Approval** is only what Willow itself asks, with [`approvals`](#approvals). It comes after all exit checks.
+
+A stage of an agent without `checkAs` and `exitChecks` has none: nobody checks its result, not even the foreman.
 
 ### Which check goes where
 
