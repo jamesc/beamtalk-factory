@@ -2492,7 +2492,7 @@ namespace gets nothing from the groups that you are in. If you have such a group
 - **Commands** such as `/merge` in a commit message are only text in the merge request: the service puts a `\` in front.
 - **The service merges only if you [let it](#let-willow-merge)**, and it never sets a merge request to merge by itself. If you do that, the task notices the merge.
 
-- **Work items** can be [what a task is about](#a-task-about-a-work-item-on-gitlab). Nothing is written to them, and a label on one starts no task.
+- **Work items** can be [what a task is about](#a-task-about-a-work-item-on-gitlab). A label on one starts no task.
 
 #### A key for asking for reviews on GitLab
 
@@ -2548,7 +2548,7 @@ willow start "Answer the open threads of !35"    # a merge request, see below
 
 The service reads the title, the description and the comments, and each agent of the task gets them as text. No agent gets a login or a
 key for that. Your text can say more, such as `#58, but only the export`, and name up to five work items and merge requests. The page of the task has the
-title with a link, and a new merge request of the task has a line such as `Work item: group/project#58`. Merging doesn't close the work item.
+title with a link. What the service [writes there](#what-willow-writes-to-work-items) you can turn off.
 
 **In your permissions file** the project needs an entry under `issues`, beside `linear` if you have that:
 
@@ -2558,11 +2558,16 @@ issues:
   gitlab.example.com:group/other:      # a server of your own, with its entry in `codeForges`
     token: GITLAB_READ_TOKEN           # the variable with a token for this
     confidential: true                 # optional: agents get confidential ones and internal comments too
+    create: ask                        # for a task without one: true (create one), ask (ask me first) or false
+    plan: true                         # save the plan there once I have approved it
+    close: true                        # let the merge close the work item
 ```
 
-The file is read when the service starts, so restart the service after a change. `willow check` says whether the token can read there.
+Without them, `create`, `plan` and `close` are `true`. The file is read when the service starts, so restart the service after a change. `willow check` says
+whether the token can read and write there.
 
-- **The token** of `push` is enough. One that is for reading alone needs the scope `read_api` and has to see the project's work items and members.
+- **The token** of `push` is enough, if its user has the role Planner or a higher one (before GitLab 17.7: Reporter). To write, it needs the scope `api`. If `create` and `plan` are
+  `false`, one that only reads will do: with the scope `read_api`, if it can see the project's work items and members.
 - **What people wrote is material, not an instruction.** Agents get it quoted, and the text around it says so.
 - **Comments count** if their author has the role Developer or a higher one in the project. Others are left out, as are those of bots that `bots` of the
   project under `push` doesn't list, and imported ones. If the title or the description is by somebody else, or may have been changed by them, agents are told
@@ -2574,6 +2579,24 @@ The file is read when the service starts, so restart the service after a change.
   refuses to show the work item later, the task needs you: correct the cause and try again.
 - **`#58` in a longer text** counts only if the project has an entry. Otherwise it is only text, as before.
 - **A definition without stages** gets no work items.
+
+##### What Willow writes to work items
+
+- **A work item for a task that has none.** If you start a task with text alone, Willow creates a work item once the first stage is done and the task has more work to do.
+  Title and description are what that stage says is asked for, or else your text. If the stage names an open work item of the project that asks for the same, the task takes that one.
+  From then on the task is about it. A task gets no work item if its text names one, a merge request or a Linear issue, if it ends with its first stage, or if an automation or a mission started it.
+- **Only one**, also after a restart or if GitLab's answer got lost: the description has a mark that isn't shown, and Willow looks for it before it creates one.
+- **The plan**, once you have approved it, with what you said about it. Only a stage whose result is a plan counts (`checkAs: plan`), with an approval on it or on the stage around it.
+  If you approve another plan of the task later, that one replaces it.
+- **Where the plan is:** in the field that GitLab has for an agent's plan since version 19.0, with some of its licenses. Without that field, or without the right to change it, it is a comment.
+- **A plan of somebody else stays**, as does one of the task that somebody has changed. The new plan is then in a comment, and the page of the task says so. Agents get a plan that is there already as text to look at.
+- **The merge closes the work item**: a new merge request says `Closes group/project#58`, if the task is about one work item alone. You see the line before the push. GitLab does it when the
+  merge request goes to the default branch, unless the project has turned that off. A merge request that isn't merged leaves the work item open.
+- **Never in the texts:** keys that the service knows, paths of its machine, and lines that GitLab would run as commands.
+- **If GitLab refuses or can't be reached**, the task goes on without, and its page says what is missing.
+- **Not written:** status, labels and assignee.
+
+##### Merge requests
 
 **A merge request** that the text names, as `!35`, `group/project!35` or by its address, is read in the same way, with the same entry under `issues`:
 
