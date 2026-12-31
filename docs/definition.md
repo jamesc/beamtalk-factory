@@ -611,6 +611,7 @@ The task and the plan are compared with the issue before that, at each stage wit
 - **What was assumed:** the agent lists what the issue leaves open and what it has chosen itself, and whether that decides what is built. You see the list first when Willow asks you something, such as at
   the approval of the plan. Your yes counts for the list too. The review of the change gets it as well.
 - **No approval is left out on an assumption:** a way with `skips` past a stage with approvals is closed while something is assumed that decides what is built and nobody has said yes to it.
+- **Nothing is merged on one either:** Willow asks before the merge then, also where the operator's file lets it merge without a yes.
 
 ## Each point of the task, with evidence
 
