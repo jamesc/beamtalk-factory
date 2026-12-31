@@ -1,0 +1,174 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ThreadCare — what the service does with an open review thread that an agent has had, by what
+/// that agent said about it; see `ThreadsForm`.
+///
+/// - Dealt with, and the task has pushed since: the answer is written into the thread, which is
+///   then resolved if only bots have written there. With a person among them it takes the
+///   operator's `resolvePeople`, and else the thread stays open for them.
+/// - Not dealt with: the answer says why, and the thread stays open.
+/// - Nothing was said about it: it stays open.
+/// - Somebody has written there since, or changed a comment, whoever it is: it stays open.
+/// - Open again after it was resolved: it stays open.
+///
+/// All of that needs `resolve` in the operator's permissions.
+///
+/// The answer comes first, as only it shows later that a thread was resolved before somebody opened
+/// it again. If the host then doesn't resolve it, the next look tries that once more, without a
+/// second answer. That is known only until the next look: after a restart, or if that look doesn't
+/// get to the threads, it looks like one that is open again and is left to a person.
+///
+/// **Limits.** The thread is read once more right before it is resolved. What comes in the moment
+/// after that is not seen. If it could not be resolved, or the host's answer to that was lost, and
+/// somebody resolves it and opens it again before the next look, that look resolves it once more.
+/// So does one after somebody has deleted the service's answer and opened the thread again.
+typed Value subclass: ThreadCare
+  field: push :: PushStep
+  /// The address of the pull request.
+  field: url :: String
+  /// By the key of the thread, what an agent said last.
+  field: said :: Dictionary(String, Dictionary) = #{}
+  /// The threads that have their answer and that the host has not resolved yet, by `keyOf:`.
+  field: closing :: List(String) = #()
+
+  class harmless: text :: String -> String =>
+    // It isn't seen, and ends a name or an address.
+    gap := String fromCodePoint: 8288
+    line := (PushOffer plain: (text replaceAllRegex: "\\s+" with: " ")) trim
+    line replaceAllRegex: "([\\\\`*_\\[\\]()!#~|$])" with: "\\\\\\1"
+      |> replaceAll: "&" with: "&amp;"
+      |> replaceAll: "<" with: "&lt;"
+      |> replaceAll: ">" with: "&gt;"
+      |> replaceAll: "@" with: "@{gap}"
+      |> replaceAll: "://" with: ":{gap}//"
+      |> replaceAll: "www." with: "www{gap}."
+      |> replaceAllRegex: "(^|\\s)/" with: "\\1{gap}/"
+
+  // --- What is known of a thread ---
+
+  /// What the agent said about the last comment that it got there, or nil.
+  lastSaid: t :: PullThread -> Dictionary | Nil =>
+    record := self.said at: "thread {t id}" ifAbsent: [nil]
+    (record notNil and: [(record at: "last" ifAbsent: [""]) =:= t last])
+      ifTrue: [record]
+      ifFalse: [nil]
+
+  /// The same, if the thread is as the agent got it.
+  recordOf: t :: PullThread -> Dictionary | Nil =>
+    record := self lastSaid: t
+    (record notNil and: [(record at: "digest" ifAbsent: [""]) =:= t digest])
+      ifTrue: [record]
+      ifFalse: [nil]
+
+  isChanged: t :: PullThread -> Boolean =>
+    (self lastSaid: t) notNil and: [(self recordOf: t) isNil]
+
+  /// The commit that the task has pushed since the agent got it, or "".
+  pushedFor: t :: PullThread -> String =>
+    record := self recordOf: t
+    record isNil ifTrue: [""] ifFalse: [record at: "pushed" ifAbsent: [""]]
+
+  isDone: t :: PullThread -> Boolean =>
+    record := self recordOf: t
+    record notNil and: [(record at: "is") =:= "done" and: [(self pushedFor: t) isNotEmpty]]
+
+  isDeclined: t :: PullThread -> Boolean =>
+    record := self recordOf: t
+    record notNil and: [(record at: "is") =/= "done"]
+
+  keyOf: t :: PullThread -> String => "{t id} {t end}"
+
+  isReopened: t :: PullThread -> Boolean =>
+    (t closed includes: t end) and: [(self.closing includes: (self keyOf: t)) not]
+
+  /// Whether it stays open for the person who has written there.
+  isForPeople: t :: PullThread -> Boolean =>
+    t isWhole and: [(self mayResolve: t) not]
+
+  mayResolve: t :: PullThread -> Boolean =>
+    t isWhole and: [
+      self.push permission resolvePeople or: [t all allSatisfy: [:c :: PullComment | c isByBot]]
+    ]
+
+  // --- What it does ---
+
+  /// Whether it is to be resolved.
+  closes: t :: PullThread -> Boolean =>
+    (self isDone: t) and: [self mayResolve: t]
+
+  hasWork: t :: PullThread -> Boolean =>
+    self.push permission resolve ifFalse: [^false]
+    ((self isDone: t) or: [self isDeclined: t]) ifFalse: [^false]
+    (self isReopened: t) ifTrue: [^false]
+    (self closes: t) or: [(t answered includes: t end) not]
+
+  /// Answers `t`, and resolves it if that is right. Answers `#resolved`, `#open`, or `{key, why}`
+  /// if that failed; `key` is that of a thread which has its answer, or "".
+  see: t :: PullThread token: token :: String -> Symbol | Tuple(String, Exception) =>
+    (self hasWork: t) ifFalse: [^#open]
+    record := (self recordOf: t) ifNil: [^#open]
+    closes := self closes: t
+    (closes and: [self.closing includes: (self keyOf: t)]) ifFalse: [
+      text := self textOf: record for: t closes: closes token: token
+      (self.push forge answer: t saying: text token: token) match: [
+        Result ok: _ -> nil;
+        Result error: e -> ^{"", e}
+      ]
+    ]
+    closes ifFalse: [^#open]
+    (Result tryDo: [
+      (self isStill: t token: token) and: [(self.push forge resolve: t token: token) unwrap]
+    ]
+    ) match: [
+      Result ok: isResolved -> isResolved ifTrue: [#resolved] ifFalse: [#open];
+      Result error: e -> {self keyOf: t, e}
+    ]
+
+  isStill: t :: PullThread token: token :: String -> Boolean =>
+    talk := (self.push forge talkAt: self.url token: token) unwrap
+    mark := ThreadMark token: token
+    now := talk threads detect: [:each :: PullThread | each id =:= t id] ifNone: [nil]
+    now match: [
+      found :: PullThread -> [
+        read := mark read: found
+        read isWhole and: [read digest =:= t digest]
+      ] value;
+      _ -> false
+    ]
+
+  textOf: record :: Dictionary
+      for: t :: PullThread
+      closes: closes :: Boolean
+      token: token :: String -> String =>
+    commit := (self pushedFor: t) take: 12
+    end := closes
+      ifTrue: [
+        "The task has pushed commit {commit} for it, and the service resolves the thread. Reopen it if something is still missing."
+      ]
+      ifFalse: [
+        (self isDone: t)
+          ifTrue: [
+            "The task has pushed commit {commit} for it. The thread stays open for whoever wrote it."
+          ]
+          ifFalse: ["The agent has not done what this thread asks for, so it stays open."]
+      ]
+    kind := closes ifTrue: ["resolves"] ifFalse: ["answers"]
+    mark := (ThreadMark token: token) textFor: t kind: kind
+    "The agent of this task says:\n\n> {self quoted: "{record at: "what"}" token: token}\n\n{end}\n\n{mark}"
+
+  /// An agent wrote it, and it goes out under the name of the operator's account. So it has no
+  /// line of its own, calls nobody, and nothing in it is a link, a picture or a tag.
+  quoted: text :: String token: token :: String -> String =>
+    (self hasSecret: text token: token)
+      ifTrue: [^"(The text is left out, as a key that the service knows is in it.)"]
+    ThreadCare harmless: text
+
+  hasSecret: text :: String token: token :: String -> Boolean =>
+    mask := self.push maskWith: token
+    (mask mask: text) =/= text or: [
+      (Result tryDo: [(SecretForms of: mask secrets values) in: (Binary fromIolist: text)]) match: [
+        Result ok: found -> found isNotEmpty;
+        Result error: _ -> true
+      ]
+    ]

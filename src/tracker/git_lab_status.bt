@@ -1,0 +1,122 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitLabStatus — the status of one work item on GitLab, and those that the service can give it.
+/// It is one of three things:
+///
+/// - **labels**, if the operator says which ones, as `status` under `labels` in the
+///   `PermissionsFile`;
+/// - else **GitLab's own status**, which is there since GitLab 18.4 with the licenses Premium and
+///   Ultimate. Only GraphQL has it, and GitLab calls that an experiment;
+/// - else only **open** and **closed**, and then the service changes nothing about it.
+///
+/// A status that closes the work item isn't offered, nor is one of the kind triage.
+typed Value subclass: GitLabStatus
+  field: lab :: GitLab
+  /// The project, with all of its groups, and the number of the work item in it.
+  field: path :: String
+  field: number :: Integer
+  field: token :: String
+  /// Which labels are the status, or nil.
+  field: rule :: LabelRule | Nil = nil
+
+  class openKinds -> List(String) => #("TO_DO", "IN_PROGRESS")
+
+  class question -> String =>
+    "query($path: ID!, $iid: String!) \{ namespace(fullPath: $path) \{ workItem(iid: $iid) \{ id\n      features \{ status \{ status \{ id name } } }\n      workItemType \{ widgetDefinitions \{ ... on WorkItemWidgetDefinitionStatus \{ allowedStatuses \{ id name category } } } } } } }"
+
+  class order -> String =>
+    "mutation($id: WorkItemID!, $status: WorkItemsStatusesStatusID!) \{ workItemUpdate(input: \{ id: $id, statusWidget: \{ status: $status } }) \{ errors } }"
+
+  /// What stands for it if a work item has no label for one.
+  class none -> TrackedStatus => TrackedStatus id: "none" name: "none"
+
+  class only: name :: String -> TrackedStatus =>
+    TrackedStatus id: name name: name
+
+  class labelled: labels :: List(TrackedLabel) -> TrackedStatus =>
+    names := (labels collect: [:l :: TrackedLabel | l name]) sort join: ", "
+    TrackedStatus new: #{#id => "label {names}", #name => names, #labels => labels}
+
+  graph -> ForgeApi => ForgeApi gitLab: "{self.lab url}/api"
+
+  /// The status of `item`, as GitLab's REST interface has the work item, and the open ones that it
+  /// can get. An error is signalled.
+  of: item :: JsonValue -> Tuple(TrackedStatus, List(TrackedStatus)) =>
+    rule := self.rule
+    rule isNil ifFalse: [^self of: item by: rule]
+    state := (ForgeJson text: "state" in: item) =:= "closed" ifTrue: ["closed"] ifFalse: ["open"]
+    self ownOne match: [
+      {_, now, open} -> {now, open};
+      _ ->
+        {
+          GitLabStatus only: state,
+          state =:= "open" ifTrue: [#(GitLabStatus only: state)] ifFalse: [#()]
+        }
+    ]
+
+  of: item :: JsonValue by: rule :: LabelRule -> Tuple(TrackedStatus, List(TrackedStatus)) =>
+    has := (ForgeJson listAt: #("labels") in: item)
+      collect: [:l :: JsonValue | GitLabLabels named: "{l}"]
+      |> select: [:l :: TrackedLabel | rule has: l]
+    all := (GitLabLabels new: #{#lab => self.lab, #path => self.path, #token => self.token})
+      of: rule
+    now := has isEmpty ifTrue: [GitLabStatus none] ifFalse: [GitLabStatus labelled: has]
+    {now, all collect: [:l :: TrackedLabel | GitLabStatus labelled: #(l)]}
+
+  /// `{the id of the work item, its status, the open ones}` by GitLab's own field, or nil if there
+  /// is none for it or the token can't see it.
+  ownOne -> Tuple(String, TrackedStatus, List(TrackedStatus)) | Nil =>
+    asked := self graph
+      query: GitLabStatus question
+      with: #{"path" => self.path, "iid" => self.number asString}
+      token: self.token
+    item := asked match: [
+      Result ok: data -> ForgeJson at: #("namespace", "workItem") in: data;
+      // Such as one that says that it knows no field with this name.
+      Result error: e -> e kind =:= #argument_error ifTrue: [^nil] ifFalse: [^e signal]
+    ]
+    now := ForgeJson at: #("features", "status", "status") in: item
+    id := ForgeJson text: "id" in: item
+    (now isNil or: [id isEmpty]) ifTrue: [^nil]
+    allowed := (ForgeJson listAt: #("workItemType", "widgetDefinitions") in: item)
+      flatMap: [:d :: JsonValue | ForgeJson listAt: #("allowedStatuses") in: d]
+    open := allowed select: [:s :: JsonValue |
+      GitLabStatus openKinds includes: (ForgeJson text: "category" in: s) uppercase
+    ]
+    {id, self from: now, open collect: [:s :: JsonValue | self from: s]}
+
+  from: status :: JsonValue -> TrackedStatus =>
+    TrackedStatus id: (ForgeJson text: "id" in: status) name: (ForgeJson text: "name" in: status)
+
+  /// Gives the work item `status`, one of GitLab's own, if it still has `before`. Answers why it
+  /// isn't written, or nil.
+  write: status :: TrackedStatus
+      after: before :: TrackedStatus -> Result(String | Nil, Exception) =>
+    own := [Result ok: self ownOne] on: Error do: [:e | Result error: e]
+    {id, now} := own match: [
+      Result error: e -> ^Result error: e;
+      Result ok: {found, seen, _} -> {found, seen};
+      _ -> ^Result ok: "GitLab has no status for this work item any more"
+    ]
+    now id =:= before id
+      ifFalse: [^Result ok: "someone has just changed the status to {now name}, so it stays"]
+    done := self graph
+      query: GitLabStatus order
+      with: #{"id" => id, "status" => status id}
+      token: self.token
+    done match: [
+      Result error: e ->
+        e kind =:= #argument_error
+          ifTrue: [Result ok: "the status is not set: {e hint ifNil: [e message]}"]
+          ifFalse: [Result error: e];
+      Result ok: data -> [
+        errors := ForgeJson listAt: #("workItemUpdate", "errors") in: data
+        errors isEmpty
+          ifTrue: [Result ok: nil]
+          ifFalse: [
+            said := ("{errors first}" replaceAll: self.token with: "***") take: 300
+            Result ok: "GitLab didn't set the status: {PushOffer plain: said}"
+          ]
+      ] value
+    ]

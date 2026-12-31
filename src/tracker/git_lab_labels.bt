@@ -1,0 +1,76 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitLabLabels — the labels that the work items of one project on GitLab can get: its own and
+/// those of the groups around it. It only reads.
+///
+/// GitLab's interface takes labels by name and makes a new one of a name that it doesn't know. So
+/// the service writes only names that it has found here. The name is the `id` of each.
+///
+/// What stands before the last `::` of a scoped label is its group, such as `size` of `size::M`.
+typed Value subclass: GitLabLabels
+  field: lab :: GitLab
+  /// The project, with all of its groups.
+  field: path :: String
+  field: token :: String
+
+  /// So many pages of 100 are read for one search.
+  class maxPages -> Integer => 5
+
+  class named: name :: String -> TrackedLabel =>
+    parts := name split: "::"
+    group := parts size < 2 ifTrue: [""] ifFalse: [(parts take: parts size - 1) join: "::"]
+    TrackedLabel new: #{
+      #id => name,
+      #name => name,
+      #group => (group isEmpty ifTrue: [nil] ifFalse: [group])
+    }
+
+  /// Those whose name has `text` in it, or all for "". An error is signalled.
+  with: text :: String -> List(TrackedLabel) =>
+    search := text isEmpty ifTrue: [""] ifFalse: ["&search={text urlEncoded}"]
+    list := "{self.lab projectAt: self.path}/labels?per_page=100{search}"
+    names :: List(String) := #()
+    page := 1
+    hasMore := true
+    [hasMore and: [page <= GitLabLabels maxPages]] whileTrue: [
+      {here, more} := (self.lab api page: "{list}&page={page}" token: self.token) unwrap
+      names := names ++ (self namesIn: here)
+      hasMore := more
+      page := page + 1
+    ]
+    names unique collect: [:n :: String | GitLabLabels named: n]
+
+  /// Without those that are archived, and without one that would be two names in a request.
+  namesIn: found :: List(JsonValue) -> List(String) =>
+    found reject: [:l :: JsonValue | (ForgeJson at: #("archived") in: l) =:= true]
+      |> collect: [:l :: JsonValue | ForgeJson text: "name" in: l]
+      |> reject: [:n :: String | n isEmpty or: [n includesSubstring: ","]]
+
+  /// Those with one of `names`. The case counts only if several differ in nothing else.
+  named: names :: List(String) -> Result(List(TrackedLabel), Exception) =>
+    [
+      found :: List(TrackedLabel) := #()
+      names do: [:name :: String |
+        same := (self with: name) select: [:l :: TrackedLabel | l isNamed: name]
+        exact := same select: [:l :: TrackedLabel | l name =:= name]
+        best := exact isEmpty ifTrue: [same] ifFalse: [exact]
+        best size > 1 ifTrue: [
+          (self.lab api
+            failed: #argument_error
+            because: "GitLab has more than one label '{name}', which differ in upper and lower case"
+          ) unwrap
+        ]
+        found := found ++ best
+      ]
+      Result ok: found
+    ] on: Error do: [:e | Result error: e]
+
+  /// Those that belong to `rule`.
+  of: rule :: LabelRule -> List(TrackedLabel) =>
+    group := rule group
+    prefix := rule prefix
+    found := group isNil
+      ifFalse: [self with: "{group}::"]
+      ifTrue: [prefix isNil ifFalse: [self with: prefix] ifTrue: [(self named: rule oneOf) unwrap]]
+    found select: [:l :: TrackedLabel | rule has: l]

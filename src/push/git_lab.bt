@@ -499,7 +499,15 @@ typed Value subclass: GitLab
       at := self projectAt: repository
       project := ask value: at
       why := self whyNoMergeIn: project at: at by: permission with: ask
-      why isNil ifTrue: [{true, self aboutTrains: project by: permission}] ifFalse: [{false, why}]
+      why isNil
+        ifTrue: [
+          notes := #(
+            self aboutTrains: project by: permission,
+            self aboutSquash: project by: permission
+          )
+          {true, (notes reject: [:n :: String | n isEmpty]) join: ". "}
+        ]
+        ifFalse: [{false, why}]
     ]
 
   /// Whether the field is always there where trains are possible is not in GitLab's documentation;
@@ -511,6 +519,23 @@ typed Value subclass: GitLab
     (ForgeJson at: #("merge_trains_enabled") in: project) isNil
       ifTrue: ["GitLab doesn't say whether the project has merge trains. If it has, take `merge` out: Willow would merge past them"]
       ifFalse: [""]
+
+  /// The setting of the project comes before what an order says.
+  aboutSquash: project :: JsonValue by: permission :: MergePermission -> String =>
+    isSquash := permission method =:= #squash
+    (ForgeJson text: "squash_option" in: project) match: [
+      "always" ->
+        isSquash
+          ifTrue: [""]
+          ifFalse: [
+            "The project always squashes commits, whatever `method: {permission method}` says. Change one of the two if you don't want that"
+          ];
+      "never" ->
+        isSquash
+          ifFalse: [""]
+          ifTrue: ["The project never squashes commits, whatever `method: squash` says. Change one of the two if you don't want that"];
+      _ -> ""
+    ]
 
   whyNoMergeIn: project :: JsonValue
       at: at :: String
@@ -613,22 +638,27 @@ typed Value subclass: GitLab
       failed: #argument_error
       because: "the service can look for earlier proposals on github.com only, so far"
 
-  /// Resolved first: if the reply is then lost, nobody writes it twice. Should the reply open it
-  /// again, it is resolved once more.
-  resolve: thread :: PullThread
+  resolve: thread :: PullThread token: token :: String -> Result(Boolean, Exception) =>
+    here := (self pathOf: thread) ifNil: [^self noDiscussion]
+    path := "{here}?resolved=true"
+    (self api ask: #put path: path body: "" token: token) match: [
+      Result ok: done -> [
+        notes := ForgeJson listAt: #("notes") in: done
+        Result
+          ok: (notes allSatisfy: [:n :: JsonValue | (ForgeJson at: #("resolved") in: n) =/= false])
+      ] value;
+      Result error: e -> Result error: e
+    ]
+
+  answer: thread :: PullThread
       saying: text :: String
       token: token :: String -> Result(Boolean, Exception) =>
-    // It is from `GitLabTalk`, and becomes a path.
-    (thread id matchesRegex: "^[A-Za-z0-9_.%-]+/merge_requests/[0-9]+/discussions/[0-9a-f]+\\z")
-      ifFalse: [^self api failed: #argument_error because: "there is no such discussion"]
-    path := "/projects/{thread id}"
-    Result tryDo: [
-      close := [(self api ask: #put path: "{path}?resolved=true" body: "" token: token) unwrap]
-      close value
-      body := Json generate: #{"body" => (self terms safe: text)}
-      note := (self api ask: #post path: "{path}/notes" body: body token: token) unwrap
-      (ForgeJson at: #("resolved") in: note) =:= false ifTrue: [close value]
-      true
+    here := (self pathOf: thread) ifNil: [^self noDiscussion]
+    body := Json generate: #{"body" => (self terms safe: text)}
+    path := "{here}/notes"
+    (self api ask: #post path: path body: body token: token) match: [
+      Result ok: _ -> Result ok: true;
+      Result error: e -> Result error: e
     ]
 
   pipelineIn: repository :: String token: token :: String -> GitLabPipeline =>
@@ -637,6 +667,16 @@ typed Value subclass: GitLab
       project: (self projectAt: repository)
 
   // --- Paths ---
+
+  /// Of a thread from `GitLabTalk`, or nil if its id doesn't have the form for that.
+  pathOf: thread :: PullThread -> String | Nil =>
+    (thread id matchesRegex: "^[A-Za-z0-9_.%-]+/merge_requests/[0-9]+/discussions/[0-9a-f]+\\z")
+      ifTrue: ["/projects/{thread id}"]
+      ifFalse: [nil]
+
+  noDiscussion -> Result(Never, Exception) =>
+    self api failed: #argument_error because: "there is no such discussion"
+
   projectAt: repository :: String -> String =>
     "/projects/{repository urlEncoded}"
 
