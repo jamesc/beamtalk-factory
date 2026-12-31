@@ -12,6 +12,9 @@ typed Actor subclass: MergeTaskJob
   /// Who says as the last thing whether the order may go out, or nil in a test of the job alone.
   state: task :: Task | Nil = nil
 
+  /// So many looks in a row may not find it on the train before a person hears of it.
+  class mostMissed -> Integer => 2
+
   /// Answers `{outcome, sight}`, the second for the `MergeStep` of the next try. The outcome is one
   /// of
   ///
@@ -50,11 +53,123 @@ typed Actor subclass: MergeTaskJob
     steps size > 1 ifTrue: [^{self lookAt: steps, sight}]
     {look, now} := self lookOf: steps first
     step := steps first withSight: now
+    train := self trainOf: step look: look
+    held := self on: train for: step look: look
+    held isNil ifFalse: [^held]
     (self isToUpdate: step look: look) ifTrue: [
       update := MergeUpdate step: step look: look
       ^update outcome: [self mayPush]
     ]
-    {self carryOut: step look: look, now}
+    outcome := self carryOut: step look: look
+    outcome match: [
+      {#boarded} -> {self isOnTrain: look for: now onTrain, now onTrain};
+      {#maybeBoarded, why} -> {{#waits, why, false}, now onTrain};
+      _ -> {outcome, now}
+    ]
+
+  // --- The merge train ---
+
+  /// Without the operator's setting a train is left to people, and nobody asks about it.
+  trainOf: step :: MergeStep look: look :: PullLook -> TrainLook =>
+    isOpen := look state =:= #open and: [look commit isNotEmpty]
+    mayUse := step push permission merge match: [
+      m :: MergePermission -> m mergeTrain;
+      _ -> false
+    ]
+    (isOpen and: [mayUse]) ifFalse: [^TrainLook new]
+    token := (SecretResolver resolve: step push permission token) unwrap
+    (step push forge trainAt: step pull url of: look commit token: token) unwrap
+
+  /// What the train makes of this try, or nil if it goes on as without one. The checks of a commit
+  /// on a train are those of the train, so this comes before them.
+  on: train :: TrainLook
+      for: step :: MergeStep
+      look: look :: PullLook -> Tuple(Tuple, MergeSight) | Nil =>
+    sight := step sight
+    known := step approved match: [
+      yes :: MergeQuestion -> yes train;
+      _ -> ""
+    ]
+    train state match: [
+      #on -> [
+        now := sight onTrain
+        outcome := step onlyLooks
+          ifTrue: [{#held, "{step pull url} is on the merge train", ""}]
+          ifFalse: [self isOnTrain: look for: now]
+        ^{outcome, now}
+      ] value;
+      #changed -> ^{{#waits, "{step pull url} was changed just now", false}, sight};
+      _ -> nil
+    ]
+    step onlyLooks ifTrue: [^nil]
+    // The yes knows of this removal, and nothing was put on the train since.
+    isNews := train state =:= #off and: [known =/= train mark]
+    isNews ifTrue: [^self off: train for: step look: look]
+    sight isBoarded ifFalse: [^nil]
+    // The host may show the train, the merge or its reason a moment later.
+    sight missed < MergeTaskJob mostMissed ifTrue: [
+      ^{
+        {#waits, "the code host doesn't show it on the merge train just now", false},
+        sight withMissed: sight missed + 1
+      }
+    ]
+    self off: (TrainLook new: #{#state => #off, #mark => "unknown"}) for: step look: look
+
+  /// After a while a person hears of it: only they can see to a train that stands still.
+  isOnTrain: look :: PullLook for: sight :: MergeSight -> Tuple =>
+    base := PushOffer plain: look base
+    sight isLongOnTrain ifTrue: [
+      ^{
+        #waits,
+        "it has been on the merge train of {base} since {LocalTime of: sight boardedAt} and isn't merged yet. See on the code host what the train waits for, or take it off there",
+        true
+      }
+    ]
+    {
+      #waits,
+      "it is on the merge train of {base}, and is merged from there. If it isn't to be merged, take it off on the code host",
+      false
+    }
+
+  /// A yes from before the pull request was taken off doesn't put it on the train again: a person
+  /// has to know that it came off, and all else that the yes was not about.
+  off: train :: TrainLook
+      for: step :: MergeStep
+      look: look :: PullLook -> Tuple(Tuple, MergeSight) =>
+    now := MergeQuestion new: #{
+      #url => step pull url,
+      #commit => look commit,
+      #base => look base,
+      #train => train mark
+    }
+    title := step push forge terms title
+    gone := train mark =:= "unknown"
+      ifTrue: ["it isn't on the merge train any more and isn't merged, and {title} doesn't say why"]
+      ifFalse: [
+        cause := train why isEmpty ifTrue: [""] ifFalse: [". {title} says: ""{train why}"""]
+        "it was taken off the merge train without being merged{cause}"
+      ]
+    change := self reasonFor: now in: step
+    why := change isNil ifTrue: [gone] ifFalse: ["{change}. Before that, {gone}"]
+    (self unsettled: now for: step look: look) match: [
+      {#waits, more, isForPerson} -> [
+        // No pipeline comes by itself for a commit that has had one.
+        lacks := look checks anySatisfy: [:c :: PullCheck | c state =:= #missing]
+        hint := lacks ifTrue: [". Start a new pipeline for it"] ifFalse: [""]
+        {{#waits, "{why}. Now {more}{hint}", isForPerson or: [lacks]}, step sight}
+      ] value;
+      _ -> [
+        outcome := self
+          ask: (now asked: "{why}. With a yes, Willow gives the order to merge again")
+          for: step
+        // Only a new yes may put it on a train again, and a task that is held gets none.
+        isAsked := outcome match: [
+          {#ask, _} -> true;
+          _ -> false
+        ]
+        {outcome, isAsked ifTrue: [step sight withBoarded: ""] ifFalse: [step sight]}
+      ] value
+    ]
 
   /// A yes is for one pull request, so a person merges if the task has several.
   lookAt: steps :: List(MergeStep) -> Tuple =>
@@ -156,6 +271,8 @@ typed Actor subclass: MergeTaskJob
       #closed -> {#waits, "{url} was closed without being merged", true};
       // The next look sees what it has now, with the checks of that.
       #changed -> {#waits, "{url} was changed just now", false};
+      #boarded -> {#boarded};
+      #maybeBoarded -> {#maybeBoarded, answer why};
       #conflict ->
         {#returned, "{url} is in conflict with {PushOffer plain: now base}, so it was not merged"};
       #waits -> {#waits, answer why, answer isForPerson}
@@ -191,10 +308,18 @@ typed Actor subclass: MergeTaskJob
     unready isNil ifFalse: [^unready]
     self ask: question for: step
 
-  /// One person's yes doesn't stand for that of several.
+  /// One person's yes doesn't stand for that of several. An approval in the definition doesn't know
+  /// of a train that it came off, so that isn't offered then.
   ask: question :: MergeQuestion for: step :: MergeStep -> Tuple =>
     step people > 1 ifTrue: [
       why := question reason ifNil: ["nobody has said yes to the merge of {question url}"]
+      question train isEmpty ifFalse: [
+        ^{
+          #held,
+          "{why}. Willow asks one person about that, and the definition wants the approval of {step people}",
+          "put it on the merge train yourself and try again, or cancel the task"
+        }
+      ]
       ^{
         #held,
         "{why}. Willow asks one person about that, and the definition wants the approval of {step people}",
@@ -243,7 +368,8 @@ typed Actor subclass: MergeTaskJob
   /// Why there is a question, or nil if it is the first about what the task has pushed.
   reasonFor: now :: MergeQuestion in: step :: MergeStep -> String | Nil =>
     change := step approved match: [
-      before :: MergeQuestion -> self change: before to: now in: step;
+      before :: MergeQuestion ->
+        (now isSameAs: before) ifTrue: [nil] ifFalse: [self change: before to: now in: step];
       _ -> nil
     ]
     isOwn := step pull commit =:= now commit
