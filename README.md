@@ -1087,6 +1087,8 @@ agent is told to. This isn't done for a task that was started while the main bra
 
 `willow back 18 build "The dates are wrong"` sends a stuck or paused task back to a stage, which then starts again and gets your
 reason, word for word. *Send back to a stage* on its [page](#the-dashboard) and the JSON API do the same.
+If a check failed in a stage whose agent can't change the code, such as a review, the button is also in the inbox, beside *Try again*.
+The stage that can fix it is chosen already.
 
 - **Only while it stops and needs you**, whatever for, so that nothing is at work. To pause one that works, have it
   [stop after its stage](#pausing-after-a-stage). A question that is open has to be answered first.
