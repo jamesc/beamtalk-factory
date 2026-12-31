@@ -7,7 +7,7 @@ assembly line. "Factory" is the word for a definition and for a running one.
 
 The runtime is being built in phases (see `SPEC.md`). `FactoryStore` loads and
 watches a factory tree, and `FactoryService` runs a task on the factory's
-foreman, or through the factory's blueprint with its questions. It also starts tasks [by a schedule](#tasks-by-a-schedule) and [when an issue in Linear or a work item on GitLab gets a label](#tasks-by-a-label-in-linear). An automation
+foreman, or through the factory's blueprint with its questions. It also starts tasks [by a schedule](#tasks-by-a-schedule) and [when an issue in Linear or on GitHub, or a work item on GitLab, gets a label](#tasks-by-a-label-in-linear). An automation
 with any other trigger, such as a label in Linear, is refused at load.
 
 ## Try it
@@ -3212,6 +3212,46 @@ automations:
 - **How often it asks:** twice a minute for each label, and more when a work item with the label changes. With several projects, one after the other.
 - **At most 100 work items** with one label are looked at, those that changed last.
 - **Not tried with the real GitLab.** It was built from GitLab's documentation and tested with a stand-in.
+
+### Tasks by a label on GitHub
+
+The same works with a label on an issue. The rules are those for [Linear](#labels), and here is what is different.
+
+**In the definition** the provider is `github`:
+
+```yaml
+triggers:
+  - provider: github
+    event: issue_labeled
+    filter:
+      labels:
+        in: [willow-ready]
+```
+
+**In your permissions file**:
+
+```yaml
+issues:
+  acme/shop: {token: GITHUB_TOKEN}   # the name of the variable; read access is enough for this
+automations:
+  ready-issues:
+    tokens: 3M
+    github:
+      repository: acme/shop          # the same name as under `issues`
+      people: [ann]                  # logins on GitHub; without it, everyone who may write to the repository counts
+      open: 1
+```
+
+- **Who can start work on your machine.** Only people who may write to the repository when Willow looks, also if `people` lists them. GitHub has a role *Triage*, with which one can set labels but not write.
+  Such a label doesn't count, nor does one that a bot, an app or a workflow has set. **But whoever holds a person's token can start work as that person**, agents included. So give no agent a token that may write there.
+- **The text of the issue can be a stranger's.** In a public repository anybody can open an issue, and your label starts work on it. Read it before you set the label. **Whoever opened the issue can still change it afterwards,** and the task reads what it says when the work begins. Agents are told if the title or the description is by somebody who may not write.
+- **When the label was set** and by whom comes from the events that GitHub keeps for each issue. If the last one for this label doesn't say that a person has set it, nothing starts. Nor does an issue with more than 500 events of any kind.
+- **What counts from now on only:** if the label is new or was renamed, or if you change `repository`, only labels count that are set after Willow has seen that.
+- **Somebody who may no longer write** starts nothing more. For the three issues that are next in line Willow asks again each time.
+- **A label on a pull request** starts nothing.
+- **One automation waits at one place.** Make a second one for another repository.
+- **At most 100 issues** with one label are looked at, those that changed last. A label with a comma in its name can't be used.
+- **Not tried with the real GitHub.** It was built from GitHub's documentation and tested with a stand-in.
 
 ### Missions: a plan of many tasks
 

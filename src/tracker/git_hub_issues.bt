@@ -29,6 +29,13 @@ typed Value subclass: GitHubIssues
   /// The version of the interface that has the status.
   class version -> String => "2026-03-10"
 
+  /// So many issues are asked about for who set their labels, one request for each and more for the
+  /// people.
+  class mostRead -> Integer => 10
+
+  /// No further issue is asked about after this time. `Automations` waits for a minute.
+  class mostMs -> Integer => 30000
+
   title -> String => "GitHub"
 
   priorities -> List(String) =>
@@ -75,7 +82,7 @@ typed Value subclass: GitHubIssues
     rule isNil ifTrue: [^Result ok: #()]
     self ask: [
       (self labelsWith: token) of: rule
-        |> collect: [:l :: TrackedLabel | GitLabStatus labelled: #(l)]
+        |> collect: [:l :: TrackedLabel | TrackedStatus labelled: #(l)]
     ]
 
   /// The issue `number` of the repository `path`. An error if there is none, or if that is a pull
@@ -192,25 +199,177 @@ typed Value subclass: GitHubIssues
       TrackedPerson id: name name: name
     ]
 
-  // --- Who set which label: labels on GitHub start no tasks yet ---
+  // --- Who set which label ---
   mostLabelled -> Integer => 100
 
-  labelled: _names :: List(String)
+  /// GitHub takes several labels only as "all of them", so each is a question. A comma would make
+  /// two of one.
+  labelled: names :: List(String)
       in: _team :: String
-      token: _token :: String -> Result(List(LabelledIssue), Exception) =>
-    self noStarts
+      token: token :: String -> Result(List(LabelledIssue), Exception) =>
+    self ask: [
+      seen :: List(String) := #()
+      (names reject: [:name :: String | name includesSubstring: ","]) flatMap: [:name :: String |
+        list := "/repos/{self.path}/issues?state=open&sort=updated&direction=desc&per_page={self mostLabelled}&labels={name urlEncoded}"
+        {here, _} := (self api page: list token: token) unwrap
+        found := here flatMap: [:item :: JsonValue | self labelledFrom: item by: names]
+        new := found reject: [:i :: LabelledIssue | seen includes: i key]
+        seen := seen ++ (new collect: [:i :: LabelledIssue | i key])
+        new
+      ]
+    ]
 
-  idsOf: _names :: List(String)
+  /// Not for a pull request, which GitHub lists here too.
+  labelledFrom: item :: JsonValue by: names :: List(String) -> List(LabelledIssue) =>
+    (ForgeJson at: #("pull_request") in: item) isNil ifFalse: [^#()]
+    number := (ForgeJson at: #("number") in: item) match: [
+      n :: Integer -> n;
+      _ -> self api unreadable unwrap
+    ]
+    labels := (ForgeJson listAt: #("labels") in: item) collect: [:l :: JsonValue |
+      (GitHubLabels named: (ForgeJson text: "name" in: l)) withId: (self idOf: l)
+    ]
+      |> select: [:l :: TrackedLabel | names anySatisfy: [:n :: String | l isNamed: n]]
+    labels isEmpty ifTrue: [^#()]
+    #(
+      LabelledIssue new: #{
+        #key => "github.com:{self.path}#{number}",
+        #id => number asString,
+        #changedAt => (self msOf: (ForgeJson text: "updated_at" in: item)),
+        #labels => labels
+      }
+    )
+
+  /// A time as GitHub writes it, in milliseconds.
+  msOf: text :: String -> Integer =>
+    [Erlang calendar rfc3339_to_system_time: text options: #({#unit, #millisecond})]
+      on: Error
+      do: [:_ | self api unreadable unwrap]
+
+  idOf: label :: JsonValue -> String =>
+    (ForgeJson at: #("id") in: label) match: [
+      n :: Integer -> n asString;
+      _ -> self api unreadable unwrap
+    ]
+
+  /// By the number of the label, which stays if it gets another name. "" for one that isn't there.
+  idsOf: names :: List(String)
       in: _team :: String
-      token: _token :: String -> Result(Dictionary(String, String), Exception) =>
-    self noStarts
+      token: token :: String -> Result(Dictionary(String, String), Exception) =>
+    self ask: [
+      all :: Dictionary(String, String) := #{}
+      names do: [:name :: String |
+        path := "/repos/{self.path}/labels/{name urlEncoded}"
+        id := (self api ask: #get path: path body: "" token: token) match: [
+          Result ok: l ->
+            (ForgeJson text: "name" in: l) lowercase =:= name lowercase
+              ifTrue: [self idOf: l]
+              ifFalse: [self api unreadable unwrap];
+          Result error: e -> (ForgeApi is: 404 in: e) ifTrue: [""] ifFalse: [e signal]
+        ]
+        all := all at: name lowercase put: id
+      ]
+      all
+    ]
 
-  settingsOf: _issues :: List(LabelledIssue)
-      token: _token :: String -> Result(List(LabelledIssue), Exception) =>
-    self noStarts
+  /// Of so many at once, and for so long. The others are asked for a minute later, as is one that
+  /// can't be read, which holds up no other.
+  settingsOf: issues :: List(LabelledIssue)
+      token: token :: String -> Result(List(LabelledIssue), Exception) =>
+    self ask: [
+      begun := self monotonic
+      read :: List(LabelledIssue) := #()
+      trouble :: Exception | Nil := nil
+      // Each is asked about once.
+      givers :: Dictionary(String, LabelGiver) := #{}
+      (issues take: GitHubIssues mostRead) do: [:i :: LabelledIssue |
+        self monotonic - begun < GitHubIssues mostMs ifTrue: [
+          [
+            settings :: List(LabelSetting) := #()
+            // GitHub doesn't say in which order they come, so all of them are needed.
+            events := self labelEventsOf: i id asInteger token: token
+            i labels do: [:l :: TrackedLabel |
+              last := events isNil ifTrue: [nil] ifFalse: [self lastOf: l in: events]
+              last isNil
+                ifTrue: [settings := settings add: (LabelSetting label: l name at: 0)]
+                ifFalse: [
+                  login := GitHubAuthors loginOf: (ForgeJson at: #("actor") in: last)
+                  isApp := (ForgeJson at: #("performed_via_github_app") in: last) notNil
+                  giver := isApp
+                    ifTrue: [#program]
+                    ifFalse: [givers at: login ifAbsent: [self giverOf: login token: token]]
+                  isApp ifFalse: [givers := givers at: login put: giver]
+                  settings := settings add: (LabelSetting new: #{
+                    #label => l name,
+                    #at => (self timeOf: last),
+                    #giver => giver,
+                    #name => (Excerpt title: login to: 60),
+                    #user => (login isEmpty ifTrue: [nil] ifFalse: [login])
+                  }
+                  )
+                ]
+            ]
+            read := read add: (i withSettings: settings)
+          ] on: Error do: [:e | trouble := e]
+        ]
+      ]
+      (read isEmpty and: [trouble notNil]) ifTrue: [trouble signal]
+      read
+    ]
 
-  noStarts -> Result(Never, Exception) =>
-    self no: "a label on GitHub can't start a task yet"
+  monotonic -> Integer => Erlang erlang monotonic_time: #millisecond
+
+  /// Those that set or take away a label, or nil if the issue has more events of all kinds than are
+  /// looked through. Its author can bring that about, so it is no error and holds up no other
+  /// issue.
+  labelEventsOf: number :: Integer token: token :: String -> List(JsonValue) | Nil =>
+    found :: List(JsonValue) := #()
+    page := 1
+    hasMore := true
+    [hasMore] whileTrue: [
+      page > ForgeApi mostPages ifTrue: [^nil]
+      list := "{self at: number}/events?per_page=100&page={page}"
+      {here, more} := (self api page: list token: token) unwrap
+      found := found
+        ++ (here select: [:e :: JsonValue |
+          #("labeled", "unlabeled") includes: (ForgeJson text: "event" in: e)
+        ]
+        )
+      hasMore := more
+      page := page + 1
+    ]
+    found
+
+  /// The last event of `label` if that has added it, or nil. An event has only the name that the
+  /// label had then. So nobody has set one that got this name later.
+  lastOf: label :: TrackedLabel in: events :: List(JsonValue) -> JsonValue =>
+    own := events select: [:e :: JsonValue |
+      name := ForgeJson text: "name" in: (ForgeJson at: #("label") in: e)
+      label isNamed: name
+    ]
+    own isEmpty ifTrue: [^nil]
+    last := own
+      inject: own first
+      into: [:best :: JsonValue :e :: JsonValue |
+        // Of two in one second, the one with the higher number is the later one.
+        since := (self timeOf: e) - (self timeOf: best)
+        isLater := since > 0
+          or: [since =:= 0 and: [(self idOf: e) asInteger > (self idOf: best) asInteger]]
+        isLater ifTrue: [e] ifFalse: [best]
+      ]
+    (ForgeJson text: "event" in: last) =:= "labeled" ifTrue: [last] ifFalse: [nil]
+
+  timeOf: event :: JsonValue -> Integer =>
+    self msOf: (ForgeJson text: "created_at" in: event)
+
+  /// A person counts who may write to the repository now, by the rule for comments. A role with
+  /// which one may only sort issues sets labels too, and doesn't count.
+  giverOf: login :: String token: token :: String -> LabelGiver =>
+    login isEmpty ifTrue: [^#nobody]
+    (login endsWith: "[bot]") ifTrue: [^#program]
+    (self.hub canWrite: login in: self.path token: token) unwrap
+      ifTrue: [#person]
+      ifFalse: [#nobody]
 
   // --- Writing ---
 
