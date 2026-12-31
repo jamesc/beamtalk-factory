@@ -3242,6 +3242,11 @@ that waits longest and a button to where you answer it, the tasks in progress an
 that ended and how, the tokens and the automations. As long as there is no task it
 shows what the first one needs and what of that is missing, in the words of `willow check`, and a field to start it.
 
+Above the finished tasks Home says how many got through with nothing but approvals, such as *6 of the last 10 tasks needed only your approval*,
+with a link to what the others needed: a stuck task that somebody tried again, an instruction, more tokens, an answer to a question of an
+agent, or a cancel. Each has a cause, such as *Missing access or program* or *Wrong result*. The page of a finished task says the same of that
+task. Approvals of the definition don't count, and tasks that triage closed as done already or as a duplicate are left out.
+
 Home updates without reloading. What it says is always up to date, but nothing moves
 while you look at it: new questions and tasks wait behind a button at the top, such as *Show 1 new question*. They also
 show when you come back to the page, and when you haven't touched it for a minute.
