@@ -32,8 +32,8 @@
 /// has passed and there is no conflict, before the review and all that comes after it. If somebody
 /// makes it a draft again, it waits for them.
 ///
-/// **What it writes.** Only that mark, and what `PushPermission rerun` and `resolve` allow, and
-/// that only with `mayWrite`.
+/// **What it writes.** Only that mark, and what `PushPermission rerun`, `resolve` and
+/// `reviewers` allow, and that only with `mayWrite`.
 typed Value subclass: PullVisit
   field: push :: PushStep
   field: pull :: PushedPull
@@ -80,6 +80,9 @@ typed Value subclass: PullVisit
   /// Whether a person looks at how it stands, and what the last look has to say of that, or nil.
   field: tells :: Boolean = false
   field: stand :: PullStand | Nil = nil
+  /// The commit for which the operator's `reviewers` were asked, and what the host said to that.
+  field: calledFor :: String = ""
+  field: calledWhy :: String = ""
   /// When the pipeline of the commit `dueFor` should be done, or nil; asked once for each commit.
   field: dueFor :: String = ""
   field: due :: Integer | Nil = nil
@@ -244,7 +247,10 @@ typed Value subclass: PullVisit
     after := isUpToDate ifTrue: [here withRefused: nil] ifFalse: [here]
     here := here noticing: found
     after := after noticing: found
-    judged := here judgeAll: found isOurs: isOurs token: token
+    {judged, after} := after
+      calling: (here judgeAll: found isOurs: isOurs token: token)
+      about: found
+      token: token
     seen := #{} at: url put: #{"commit" => found commit, "base" => found base}
     verdict := judged result =:= #green ifTrue: [judged withSeen: seen] ifFalse: [judged]
     waited := verdict review match: [
@@ -253,6 +259,35 @@ typed Value subclass: PullVisit
     ]
     verdict result =:= #draft ifFalse: [^{verdict, waited}]
     after markReady: verdict token: token
+
+  /// Puts the operator's `reviewers` down once only an approval is missing, one time per commit,
+  /// and tells with `verdict` if that didn't work. What it waits for stays the same then.
+  calling: verdict :: PullVerdict
+      about: found :: PullLook
+      token: token :: String -> Tuple(PullVerdict, PullVisit) =>
+    isOff := self.push permission reviewers isEmpty or: [self.mayWrite not]
+    (isOff or: [verdict lacksApproval not]) ifTrue: [^{verdict, self}]
+    after := self
+    self.calledFor =:= found commit ifFalse: [
+      tried := Result tryDo: [
+        call := ReviewerCall
+          push: self.push
+          url: self.pull url
+          reviews: (self reviewsOf: found commit token: token) unwrap
+        call ask: call open token: token
+      ]
+      after := tried match: [
+        Result ok: why -> self withCalledFor: found commit |> withCalledWhy: why;
+        // It is tried again at the next look, which is later if the host wants that.
+        Result error: e -> [
+          (HostPause in: e) isNil ifFalse: [e signal]
+          text := (PushOffer plain: (e hint ifNil: [e message])) take: 300
+          self withCalledWhy: "Willow could not add the reviewers yet: {text}"
+        ] value
+      ]
+    ]
+    after calledWhy isEmpty ifTrue: [^{verdict, after}]
+    {verdict withWhy: "{verdict why}. {after calledWhy}", after}
 
   /// With the time at which a check of this commit was first seen failed.
   noticing: found :: PullLook -> PullVisit =>
@@ -724,7 +759,12 @@ typed Value subclass: PullVisit
     wantsRules := self isFor: "host-rules"
     (wantsApprovals or: [wantsRules]) ifFalse: [
       (self.isPart not and: [self isForAll and: [found holds isNotEmpty]]) ifFalse: [^nil]
-      ^self waiting: (self holdsOf: found)
+      hold := self waiting: (self holdsOf: found)
+      hasToAsk := self.mayWrite and: [self.push permission reviewers isNotEmpty]
+      hasToAsk ifFalse: [^hold]
+      // What GitLab says there is one thing at a time.
+      open := (self.push forge wantsOf: self.pull url token: token) unwrap
+      ^hold withLacksApproval: (open lacksApproval and: [open rules isEmpty])
     ]
     wants := (self.push forge wantsOf: self.pull url token: token) unwrap
     word := self.push forge terms pull
@@ -732,7 +772,7 @@ typed Value subclass: PullVisit
       turn := PullTurn
         what: "somebody still has to approve the {word} on {self title}"
         places: #(self.pull url)
-      ^self waiting: wants approvals |> withTurn: turn
+      ^self waiting: wants approvals |> withTurn: turn |> withLacksApproval: wants rules isEmpty
     ]
     (wantsRules and: [wants rules isNotEmpty]) ifFalse: [^nil]
     text := self.refused match: [

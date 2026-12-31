@@ -17,6 +17,15 @@ typed Value subclass: GitLabIssues
   /// Whether the service may touch confidential ones.
   field: confidential :: Boolean = false
 
+  /// So many issues are asked about for who set their labels, one request for each and more for the
+  /// people.
+  class mostRead -> Integer => 10
+
+  class mostEventPages -> Integer => 3
+
+  /// No further issue is asked about after this time. `Automations` waits for a minute.
+  class mostMs -> Integer => 30000
+
   title -> String => "GitLab"
 
   priorities -> List(String) => #()
@@ -80,12 +89,14 @@ typed Value subclass: GitLabIssues
         ifTrue: [(self no: (GitLabItem secretOf: key)) unwrap]
       {status, open} := (self statusOf: number with: token) of: item
       people := ForgeJson listAt: #("assignees") in: item
+      isClosed := (ForgeJson text: "state" in: item) =/= "opened"
       TrackedIssue new: #{
         #key => key,
         #id => number asString,
         #url => "{self.lab url}/{self.path}/-/issues/{number}",
         #status => status,
-        #isClosed => (ForgeJson text: "state" in: item) =/= "opened",
+        #isClosed => isClosed,
+        #duplicateOf => (isClosed ifTrue: [self originalOf: item token: token] ifFalse: [#()]),
         #open => open,
         #labels => ((ForgeJson listAt: #("labels") in: item)
           collect: [:l :: JsonValue | GitLabLabels named: "{l}"]
@@ -139,14 +150,173 @@ typed Value subclass: GitLabIssues
   // --- Who set which label ---
   mostLabelled -> Integer => 100
 
-  labelled: _names :: List(String)
+  /// GitLab takes several labels only as "all of them", so each is a question.
+  labelled: names :: List(String)
       in: _team :: String
-      token: _token :: String -> Result(List(LabelledIssue), Exception) =>
-    self no: "labels on GitLab start no tasks yet"
+      token: token :: String -> Result(List(LabelledIssue), Exception) =>
+    self ask: [
+      found :: List(LabelledIssue) := #()
+      names do: [:name :: String |
+        list := "{self.lab projectAt: self.path}/issues?state=opened&order_by=updated_at&sort=desc&per_page={self mostLabelled}&with_labels_details=true&labels={name urlEncoded}"
+        {here, _} := (self.lab api page: list token: token) unwrap
+        found := found ++ (here flatMap: [:item :: JsonValue | self labelledFrom: item by: names])
+      ]
+      seen :: List(String) := #()
+      found select: [:i :: LabelledIssue |
+        isNew := (seen includes: i key) not
+        isNew ifTrue: [seen := seen add: i key]
+        isNew
+      ]
+    ]
 
-  settingsOf: _issues :: List(LabelledIssue)
-      token: _token :: String -> Result(List(LabelledIssue), Exception) =>
-    self no: "labels on GitLab start no tasks yet"
+  /// Not for a confidential one that the service may not touch, as its task couldn't read it.
+  labelledFrom: item :: JsonValue by: names :: List(String) -> List(LabelledIssue) =>
+    ((ForgeJson at: #("confidential") in: item) =:= true and: [self.confidential not])
+      ifTrue: [^#()]
+    number := (ForgeJson at: #("iid") in: item) match: [
+      n :: Integer -> n;
+      _ -> self.lab api unreadable unwrap
+    ]
+    labels := (ForgeJson listAt: #("labels") in: item) collect: [:l :: JsonValue |
+      (GitLabLabels named: (ForgeJson text: "name" in: l)) withId: (self idOf: l)
+    ]
+      |> select: [:l :: TrackedLabel | names anySatisfy: [:n :: String | l isNamed: n]]
+    labels isEmpty ifTrue: [^#()]
+    #(
+      LabelledIssue new: #{
+        #key => "{self.lab host}:{self.path}#{number}",
+        #id => number asString,
+        #changedAt => (self msOf: (ForgeJson text: "updated_at" in: item)),
+        #labels => labels
+      }
+    )
+
+  /// A time as GitLab writes it, in milliseconds.
+  msOf: text :: String -> Integer =>
+    [Erlang calendar rfc3339_to_system_time: text options: #({#unit, #millisecond})]
+      on: Error
+      do: [:_ | self.lab api unreadable unwrap]
+
+  /// By the number of the label. If names differ in upper and lower case only, it is all of them.
+  idsOf: names :: List(String)
+      in: _team :: String
+      token: token :: String -> Result(Dictionary(String, String), Exception) =>
+    self ask: [
+      all :: Dictionary(String, String) := #{}
+      names do: [:name :: String |
+        list := "{self.lab projectAt: self.path}/labels?per_page=100&search={name urlEncoded}"
+        found := (self pagesOf: list most: GitLabLabels maxPages token: token)
+          ifNil: [(self no: "GitLab has too many labels with '{name}' in their names") unwrap]
+        ids := found
+          select: [:l :: JsonValue | (ForgeJson text: "name" in: l) lowercase =:= name lowercase]
+          |> collect: [:l :: JsonValue | self idOf: l]
+        all := all at: name lowercase put: (ids sort join: ",")
+      ]
+      all
+    ]
+
+  idOf: label :: JsonValue -> String =>
+    (ForgeJson at: #("id") in: label) match: [
+      n :: Integer -> n asString;
+      _ -> self.lab api unreadable unwrap
+    ]
+
+  /// All that the pages of `list` have, or nil if they are more than `most`.
+  pagesOf: list :: String most: most :: Integer token: token :: String -> List(JsonValue) | Nil =>
+    found :: List(JsonValue) := #()
+    page := 1
+    hasMore := true
+    [hasMore and: [page <= most]] whileTrue: [
+      {here, more} := (self.lab api page: "{list}&page={page}" token: token) unwrap
+      found := found ++ here
+      hasMore := more
+      page := page + 1
+    ]
+    hasMore ifTrue: [nil] ifFalse: [found]
+
+  /// Of so many at once, and for so long. The others are asked for a minute later, as is one that
+  /// can't be read, which holds up no other.
+  settingsOf: issues :: List(LabelledIssue)
+      token: token :: String -> Result(List(LabelledIssue), Exception) =>
+    self ask: [
+      people := GitLabWriters new: #{
+        #lab => self.lab,
+        #path => self.path,
+        #reader => (ForgeReader
+          api: (self.lab api withMostBytes: GitLabWriters mostBytes)
+          token: token
+        )
+      }
+      begun := self monotonic
+      read :: List(LabelledIssue) := #()
+      trouble :: Exception | Nil := nil
+      // Each is asked about once.
+      givers :: Dictionary(String, LabelGiver) := #{}
+      (issues take: GitLabIssues mostRead) do: [:i :: LabelledIssue |
+        self monotonic - begun < GitLabIssues mostMs ifTrue: [
+          [
+            settings :: List(LabelSetting) := #()
+            list := "{self at: i id asInteger}/resource_label_events?per_page=100"
+            // The newest events are the last, so without all of them it isn't known who it was.
+            events := self pagesOf: list most: GitLabIssues mostEventPages token: token
+            i labels do: [:l :: TrackedLabel |
+              last := events isNil ifTrue: [nil] ifFalse: [self lastOf: l in: events]
+              last isNil
+                ifTrue: [settings := settings add: (LabelSetting label: l name at: 0)]
+                ifFalse: [
+                  user := ForgeJson at: #("user") in: last
+                  id := people numberOf: user
+                  giver := givers at: id ifAbsent: [self giverFrom: user by: people]
+                  givers := givers at: id put: giver
+                  settings := settings add: (self settingOf: l by: giver in: last)
+                ]
+            ]
+            read := read add: (i withSettings: settings)
+          ] on: Error do: [:e | trouble := e]
+        ]
+      ]
+      (read isEmpty and: [trouble notNil]) ifTrue: [trouble signal]
+      read
+    ]
+
+  monotonic -> Integer => Erlang erlang monotonic_time: #millisecond
+
+  /// The last event of `label` if that has added it, or nil. It goes by the number of the label:
+  /// GitLab shows the name that it has now for all that was before, too.
+  lastOf: label :: TrackedLabel in: events :: List(JsonValue) -> JsonValue =>
+    own := events select: [:e :: JsonValue |
+      ("{ForgeJson at: #("id") in: (ForgeJson at: #("label") in: e)}") =:= label id
+    ]
+    own isEmpty ifTrue: [^nil]
+    last := own
+      inject: own first
+      into: [:best :: JsonValue :e :: JsonValue |
+        (self timeOf: e) >= (self timeOf: best) ifTrue: [e] ifFalse: [best]
+      ]
+    (ForgeJson text: "action" in: last) =:= "add" ifTrue: [last] ifFalse: [nil]
+
+  timeOf: event :: JsonValue -> Integer =>
+    self msOf: (ForgeJson text: "created_at" in: event)
+
+  settingOf: label :: TrackedLabel by: giver :: LabelGiver in: event :: JsonValue -> LabelSetting =>
+    name := ForgeJson text: "username" in: (ForgeJson at: #("user") in: event)
+    LabelSetting new: #{
+      #label => label name,
+      #at => (self timeOf: event),
+      #giver => giver,
+      #name => (Excerpt title: name to: 60),
+      #user => (name isEmpty ifTrue: [nil] ifFalse: [name])
+    }
+
+  /// A person counts who has the role Developer now, by the rule for comments. A bot is a program,
+  /// whatever the operator lists.
+  giverFrom: user :: JsonValue by: people :: GitLabWriters -> LabelGiver =>
+    id := people numberOf: user
+    id isEmpty ifTrue: [^#nobody]
+    login := (GitLabTalk reader: people reader place: "") loginFor: id
+    login isEmpty ifTrue: [^#nobody]
+    (login endsWith: "[bot]") ifTrue: [^#program]
+    (self.lab mayWrite: user in: self.path with: people reader) ifTrue: [#person] ifFalse: [#nobody]
 
   // --- Writing ---
 
@@ -206,10 +376,73 @@ typed Value subclass: GitLabIssues
       nil
     ]
 
-  mark: _issue :: TrackedIssue
-      duplicateOf: _other :: String
-      token: _token :: String -> Result(String, Exception) =>
-    self no: "work items on GitLab can't be marked as duplicates yet"
+  /// GitLab does that only by a comment with a command, which it carries out at once and doesn't
+  /// keep. An answer that gets lost is of no harm: the job looks at the work item again, and
+  /// then it is closed.
+  mark: issue :: TrackedIssue
+      duplicateOf: other :: String
+      token: token :: String -> Result(String, Exception) =>
+    self ask: [
+      number := issue id asInteger
+      // The name becomes part of a command, so it is taken apart first.
+      original := (HostItem named: other)
+        ifNil: [(self no: "'{other}' is not the name of a work item") unwrap]
+      (original isPull not and: [original host =:= self.lab host])
+        ifFalse: [(self no: "{other} is no work item on {self.lab host}") unwrap]
+      command := "/duplicate {(self checked: original token: token) label}"
+      now := (self.lab api ask: #get path: (self at: number) body: "" token: token) unwrap
+      isSecret := (ForgeJson at: #("confidential") in: now) =:= true and: [self.confidential not]
+      ((ForgeJson text: "state" in: now) =:= "opened" and: [isSecret not]) ifFalse: [
+        (self.lab api
+          failed: #resource_error
+          because: "someone changed the work item just now, so nothing is written"
+        ) unwrap
+      ]
+      body := Json generate: #{"body" => command}
+      (self.lab api ask: #post path: "{self at: number}/notes" body: body token: token) unwrap
+      after := (self issue: issue key mark: "" token: token) unwrap
+      isDone := after isClosed
+        and: [after duplicateOf anySatisfy: [:k :: String | k lowercase =:= other lowercase]]
+      isDone ifFalse: [
+        (self no: "GitLab took the request to mark it as a duplicate of {other}, but doesn't show it as one"
+        ) unwrap
+      ]
+      after status name
+    ]
+
+  /// `other`. An error if it isn't there, or is confidential and the operator doesn't allow those.
+  checked: other :: HostItem token: token :: String -> HostItem =>
+    path := "{self.lab projectAt: other path}/issues/{other number}"
+    item := (self.lab api ask: #get path: path body: "" token: token) match: [
+      Result ok: found -> found;
+      Result error: e ->
+        (ForgeApi is: 404 in: e)
+          ifFalse: [e signal]
+          ifTrue: [
+            (self no: "GitLab has no work item {other name} that this token can read") unwrap
+          ]
+    ]
+    (ForgeJson at: #("iid") in: item) =:= other number ifFalse: [self.lab api unreadable unwrap]
+    ((ForgeJson at: #("confidential") in: item) =:= true and: [self.confidential not])
+      ifTrue: [(self no: (GitLabItem secretOf: other name)) unwrap]
+    other
+
+  /// The one that GitLab closed `item` as a duplicate of. It says that by an address with the
+  /// number of the project.
+  originalOf: item :: JsonValue token: token :: String -> List(String) =>
+    link := ForgeJson text: "closed_as_duplicate_of" in: (ForgeJson at: #("_links") in: item)
+    parts := link allMatches: "/projects/[1-9][0-9]*/issues/[1-9][0-9]*\\z"
+    parts isEmpty ifTrue: [^#()]
+    (self.lab api ask: #get path: parts first body: "" token: token) match: [
+      Result ok: other -> [
+        full := ForgeJson text: "full" in: (ForgeJson at: #("references") in: other)
+        (HostItem named: "{self.lab host}:{full}") match: [
+          found :: HostItem -> #(found name);
+          _ -> #()
+        ]
+      ] value;
+      Result error: e -> (ForgeApi is: 404 in: e) ifTrue: [#()] ifFalse: [e signal]
+    ]
 
   comment: _text :: String
       on: _issue :: TrackedIssue

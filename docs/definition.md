@@ -215,7 +215,7 @@ task needs you. If one stage of an agent has results, each stage that the same t
 - **`add-comment`** writes what the stage hands on as a comment, with your answers. A new one replaces the old. An earlier stage has to
   have a way with one of the other two, as its proposal says which issue the task is about.
 
-This works for issues in Linear and for work items on GitLab. On GitLab `close-as-duplicate` isn't possible yet, and `add-comment` does nothing, as Willow
+This works for issues in Linear and for work items on GitLab. On GitLab `add-comment` does nothing, as Willow
 saves an approved plan there [without it](../README.md#what-willow-writes-to-work-items).
 
 Willow does this itself, as a short stage such as `plan-issue` on the task's page. If the issue can't be changed, that page says so, and the task goes on. It needs the
