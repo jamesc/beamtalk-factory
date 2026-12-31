@@ -1038,6 +1038,9 @@ reason, word for word. *Send back to a stage* on its [page](#the-dashboard) and 
 
 A reason can have 8 KiB.
 
+If a task is stuck after your answer about a merge has sent it back, the inbox has *Back to the question* beside *Try again*. Nothing is changed then, and
+you are asked about the merge again.
+
 ### Looking back at finished tasks
 
 `willow review` reads the full logs of the last ten finished tasks and says what cost the most and what they have in common. `willow review --since 7d`
@@ -2515,6 +2518,10 @@ push:
    only, or a fine-grained token, see below.
 5. **`willow check`** says whose key it is, whether that is a person, and whether they may ask in this project.
 
+With `personToken` instead of `requestReviewWith` the key is for all that GitLab does only for a person: these reviews, and later code that GitLab Duo writes. One key is then enough, also for
+several projects, and it may be the `token` of another one. If both are there, `requestReviewWith` asks for the reviews. `developerFlow: allow` is for that code. No stage can use it yet; `willow check` says
+already whether the key and the project are fit for it.
+
 - **What it does with it:** it asks GitLab whose key it is, and writes the comment `/request_review @GitLabDuo` on the task's merge request, once the pipeline of a commit has passed. The comment
   carries your name. For each commit it asks at most twice, and not while a review is under way or if one of the commit is there.
 - **Who pays:** GitLab [bills the review to the person who asks](https://docs.gitlab.com/user/duo_agent_platform/flows/foundational_flows/code_review/), so to you.
@@ -3072,7 +3079,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names, and with `isMerge` only the merge is a yes. If the question is about a merge, `stands` says how each pull request stood when Willow last looked: `commit`, `base`, `conflict`, the checks (`passed`, `failed`, `open`, `allowedToFail`), the reviews (`threads`, `changesBy`, `asked`), what the code host still `wants`, and `at`. What could not be read is null, and `why` says why. `merge` has what the page shows for it: the heading, the main button with its answer or addresses, and the state in words. `ends` names the answers that end the task or throw its work away: `yes`, or `maybe` if an agent decides that. The page asks once more before one of them; this address doesn't. A question where the gate asks for a decision is no answer: the status is 409 and the error's `code` is `question`, but it was asked, and `question` is its number as after `ask` |
 | `POST /api/tasks/<task>/ask` | `{"text": "What is left?"}` [asks something about it](#asking-about-a-task). `question` in the answer is a number; the one of the task's `questions` with that `event` gets the `answer` and the `state` `answered` or `failed` |
 | `POST /api/tasks/<task>/stop` | `{}` [pauses it after its stage](#pausing-after-a-stage); `stops` in the answer says after what. `{"now": true}` [ends what runs](#pausing-at-once) and pauses it there. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it stops and needs you for that, or null |
-| `POST /api/tasks/<task>/back` | `{"to": "build", "reason": "The dates are wrong."}` [sends a stuck or paused task back](#going-back-to-a-stage) to one of the stages in its `backTo` |
+| `POST /api/tasks/<task>/back` | `{"to": "build", "reason": "The dates are wrong."}` [sends a stuck or paused task back](#going-back-to-a-stage) to one of the stages in its `backTo`. `questionStage` is the one of them whose question sent the work back, or null |
 | `POST /api/tasks/<task>/tell` | `{"text": "Keep the old column."}` [tells it something](#telling-a-task-something); `counts` in the answer says from when that counts |
 | `GET /api/automations` | the automations of the definition, each with `state`, `next`, `last` and a `text` |
 | `POST /api/automations/weekly-review/run` | starts a run now and answers its `id`; also `off` and `on` |
