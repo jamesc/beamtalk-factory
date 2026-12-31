@@ -302,6 +302,7 @@ x-willow:
       size:
         oneOf: [S, M, L]
         about: S is up to a day, M up to three, L is more.
+        required: true
       area:
         prefix: "area: "
 ```
@@ -310,7 +311,10 @@ x-willow:
   a group in your tracker (`group`): in Linear a label group, on GitLab the scoped labels `size::…` for `group: size`. GitHub has none. With none of the three it is the group with
   the name of the entry.
 - **`about`** is for the agent. Say what the labels mean and when each fits.
-- **Only these labels are added or removed.** All others stay. A proposal with another label goes back to the agent.
+- **Only these labels are added or removed.** All others stay, and Willow doesn't show them to the agent. Of issues that the task's text doesn't name it shows all labels. An agent that has access to the tracker
+  itself can still see them there.
+- **`required: true`**: the stage that proposes isn't done before the issue has one. The agent is told which there are. After the third time in a row the task needs
+  you. This is the exit check [`issue`](#checking-the-issue), which you don't have to write then.
 - **What a person has changed stays.** If a label of these groups was changed since the agent looked, Willow leaves them all as they are.
 - **Labels that aren't there** aren't created.
 - **`status`, `priority` and `assignee`** can't be the name of a group, as they have places of their own.
@@ -341,8 +345,8 @@ need. Whether it is the *right* size or priority no check can tell; ask that wit
   again.* With an `assignee` in the permissions, Willow assigns it itself.
 - **A task without an issue** passes, and its page says so. So does an issue that is closed, or proposed as a duplicate.
 
-It needs the same [permission](../README.md#writing-to-the-tasks-issue) as writing to the issue. There you also say what a name such
-as `size` stands for in your tracker. No model is asked, and it takes about a second.
+It needs the same [permission](../README.md#writing-to-the-tasks-issue) as writing to the issue. What a name such as `size` stands for says
+[`issue: labels`](#the-labels-of-the-issue) at the top of the definition. If the definition has that, `labels` here can only have its names. Without it, `labels` in the permissions file says it. No model is asked, and it takes about a second.
 
 ### Checking the titles of the commits
 
