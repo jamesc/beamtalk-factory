@@ -461,7 +461,7 @@ NodeTestCase subclass: MachineCheckTest
       permissions: ConfigFixture permissions
       do: [:config |
         self assert: (MachineCheck reviewersIn: config store current) equals: #("helper[bot]")
-        page := ConfigPage body: config data at: "check"
+        page := ConfigFixture pagesOf: config data at: "check"
         self assert: (page includesSubstring: "Good review of the last commit by helper[bot]")
       ]
 
@@ -614,14 +614,32 @@ NodeTestCase subclass: MachineCheckTest
       ]
 
   workItems: pages are: state =>
+    self workItems: pages are: state status: nil allowed: false
+
+  /// `files` with a status at the stage `check`, if there is one.
+  files: files status: status =>
+    status isNil ifTrue: [^files]
+    main := files at: "factory.yaml"
+    files
+      at: "factory.yaml"
+      put: (main
+        replaceFirst: "      x-willow:\n        exitChecks:"
+        with: "      x-willow:\n        status: {status}\n        exitChecks:"
+      )
+
+  workItems: pages are: state status: status allowed: isAllowed =>
+    // Else the service may set it elsewhere only.
+    {update, elsewhere} := isAllowed
+      ifTrue: [{", update: true", ""}]
+      ifFalse: [{"", status isNil ifTrue: [""] ifFalse: [", update: true"]}]
     System setEnv: "CHECK_TEST_ITEMS" value: GitLabServer token
     [
       GitLabServer
         with: pages
         do: [:lab |
-          more := "codeForges:\n  gitlab.example.com: \{type: gitlab, url: '{lab url}'}\nissues:\n  gitlab.example.com:acme/app: \{token: CHECK_TEST_ITEMS}\n  gitlab.example.com:acme/other: \{token: CHECK_TEST_ITEMS}\n"
+          more := "codeForges:\n  gitlab.example.com: \{type: gitlab, url: '{lab url}'}\nissues:\n  gitlab.example.com:acme/app: \{token: CHECK_TEST_ITEMS{update}}\n  gitlab.example.com:acme/other: \{token: CHECK_TEST_ITEMS{elsewhere}}\n"
           ConfigFixture
-            with: (self files: #("    - run: git --version"))
+            with: (self files: (self files: #("    - run: git --version")) status: status)
             permissions: (self permissions: #("git --version")) ++ more
             do: [:config |
               answer := self askWith: config settings store: config store
@@ -637,6 +655,62 @@ NodeTestCase subclass: MachineCheckTest
             ]
         ]
     ] ensure: [System unsetEnv: "CHECK_TEST_ITEMS"]
+
+  /// So the definition says which status a stage wants, and the check whether there is one.
+  testAStatusThatTheTeamDoesNotHaveIsNamed =>
+    System setEnv: "CHECK_TEST_ISSUES" value: "planted-token-4417"
+    book := TrackerBook spawn
+    book set: FakeTracker issue
+    [
+      ask := [:status |
+        answer := self askTracker: (FakeTracker book: book) team: "ENG" more: "" status: status
+        {self item: "Linear, team ENG" in: answer group: "issues", answer at: "steps"}
+      ]
+      {fine, _} := ask value: "in progress"
+      self assert: (fine at: "says") equals: "can be read"
+      {lacks, steps} := ask value: "Planing"
+      self
+        assert: {lacks at: "state", lacks at: "says"}
+        equals: {"missing", "has no status 'Planing'"}
+      self assert: ((lacks at: "detail") includesSubstring: "Willow can set Backlog, In Progress")
+      self has: steps all: #("correct 'status' at the stages")
+    ]
+      ensure: [
+        System unsetEnv: "CHECK_TEST_ISSUES"
+        book stop
+      ]
+
+  /// GitLab's own ones, where the service may change work items.
+  testAStatusThatAProjectDoesNotHaveIsNamed =>
+    book := FieldBook spawn
+    [
+      #(
+        {"To do", "in progress", true, {"ok", "can be read and written"}},
+        // One of these closes the work item.
+        {"To do", "Done", true, {"missing", "has no status 'Done'"}},
+        {"To do", "Done", false, {"ok", "can be read and written"}},
+        // The field isn't there without the licence.
+        {
+          nil,
+          "Doing",
+          true,
+          {"unknown", "can be read and written; which statuses it has is not known"}
+        }
+      )
+        do: [:each |
+          {has, status, isAllowed, state} := each
+          book status: has
+          pages := #{
+            "GET /projects/acme%2Fapp/issues" => #(),
+            "GET /projects/acme%2Fapp/members/all" => #(),
+            "GET /projects/acme%2Fapp/members/all/4" => #{"access_level" => 15},
+            "GET /personal_access_tokens/self" => #{"scopes" => #("api"), "active" => true},
+            "GET /user" => #{"id" => 4},
+            "POST /graphql" => [:r | book graph: r body]
+          }
+          self workItems: pages are: state status: status allowed: isAllowed
+        ]
+    ] ensure: [book stop]
 
   /// A name that Linear doesn't know shows before a task needs it.
   testThePersonWhomIssuesAreAssignedTo =>
@@ -661,8 +735,11 @@ NodeTestCase subclass: MachineCheckTest
 
   askTracker: tracker team: team => self askTracker: tracker team: team more: ""
 
-  /// With a stage more, whose worker is the service.
   askTracker: tracker team: team more: lines =>
+    self askTracker: tracker team: team more: lines status: nil
+
+  /// With a stage more, whose worker is the service.
+  askTracker: tracker team: team more: lines status: status =>
     files := self files: #("    - run: git --version")
     note := ConfigFixture lines: #(
       "        note:", "          worker: clerk", "          prompt: Write the plan.",
@@ -674,7 +751,10 @@ NodeTestCase subclass: MachineCheckTest
     clerk := "---\ndescription: Writes.\nharness:\n  type: factory-tracker\n---\nWrite.\n"
     more := "issues:\n  linear:\n    token: CHECK_TEST_ISSUES\n    team: {team}\n{lines}"
     ConfigFixture
-      with: (files at: "factory.yaml" put: main |> at: "workers/clerk/worker.md" put: clerk)
+      with: (self
+        files: (files at: "factory.yaml" put: main |> at: "workers/clerk/worker.md" put: clerk)
+        status: status
+      )
       permissions: (self permissions: #("git --version")) ++ more
       do: [:config | self askWith: (config settings withTracker: tracker) store: config store]
 
