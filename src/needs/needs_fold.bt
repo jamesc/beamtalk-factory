@@ -1,0 +1,360 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// NeedsFold — finds in the records of a task each time that it needed a person; `result` has them.
+///
+/// **One need, not two.** What a person does about a stuck task can leave several records: an
+/// instruction, more tokens, and then the next step, which says that the task was stuck. So what
+/// was done stays in `pending` until the next step of the work, and a hold that this step tells of
+/// takes it in.
+///
+/// **An approval of the definition** is no need if the task goes on from it. If the same work is
+/// done again, or the task ends with a no, the result was wrong. That is only known later, so the
+/// answer waits in `undecided`.
+///
+/// **Journals of earlier builds** say only that a person let the task go on (`retried`), or that it
+/// was held (`heldMs`), or not even that. Then the cause comes from the step before.
+///
+/// ## Examples
+/// ```beamtalk
+/// NeedsFold new result times    // => 0
+/// ```
+typed Value subclass: NeedsFold
+  field: number :: Integer | Nil = nil
+  /// The factory that it is of, if that has a name.
+  field: factory :: String | Nil = nil
+  /// Whether it is no task that anyone wants to get through: a mission, or the run of a schedule
+  /// that looks after the factory itself.
+  field: isApart :: Boolean = false
+  field: blueprint :: Object = nil
+  field: needs :: List(TaskNeed) = #()
+  field: pending :: List(TaskNeed) = #()
+  /// The pause that a person has asked for, until it is over.
+  field: pause :: TaskNeed | Nil = nil
+  field: gate :: AskedGate | Nil = nil
+  field: undecided :: TaskNeed | Nil = nil
+  /// What the person said there.
+  field: answer :: String = ""
+  /// The stages that were entered, and the one that is worked on.
+  field: entered :: List(String) = #()
+  field: stage :: String = ""
+  /// Whether a person has answered in that stage.
+  field: isAnswered :: Boolean = false
+  /// The last stage that was completed, as the journal has it.
+  field: done :: JournalEvent | Nil = nil
+  /// The last step of the work.
+  field: last :: JournalEvent | Nil = nil
+  field: end :: JournalEvent | Nil = nil
+
+  applying: event :: JournalEvent -> NeedsFold =>
+    (JournalEvent talkKinds includes: event kind) ifTrue: [^self talked: event]
+    (event isTerminal ifTrue: [self ended: event] ifFalse: [self stepped: event]) withLast: event
+
+  // --- What is known now ---
+  result -> TaskNeeds =>
+    now := self.needs ++ self.pending
+    end := self.end
+    TaskNeeds new: #{
+      #number => self.number,
+      #factory => (self.factory match: [
+        name :: String -> LiveText start: name to: 200;
+        _ -> nil
+      ]
+      ),
+      #outcome => (self outcomeWith: now),
+      #needs => (now collect: [:n :: TaskNeed | n detached]),
+      #endedAt => (end isNil ifTrue: [0] ifFalse: [end timestamp])
+    }
+
+  outcomeWith: now :: List(TaskNeed) -> NeedsOutcome =>
+    end := self.end
+    end isNil ifTrue: [^#open]
+    self.isApart ifTrue: [^#left]
+    (end kind =:= #TaskCompleted and: [self wasLeftByTriage]) ifTrue: [^#left]
+    now isEmpty ifTrue: [#alone] ifFalse: [#needed]
+
+  /// Whether the task ended with a stage that only finds out what is to be done. If a person
+  /// answered there, it has to name what has the task already: else that person dropped it.
+  wasLeftByTriage -> Boolean =>
+    done := self.done ifNil: [^false]
+    s := AskedGate stage: (self textAt: "stage" in: done data) in: self.blueprint
+    isTriage := (s ifNil: [#{}]) at: "result" ifAbsent: [nil]
+      |> match: [
+        r :: Dictionary -> (r at: "gives" ifAbsent: [nil]) =:= "task";
+        _ -> false
+      ]
+    isTriage ifFalse: [^false]
+    self.isAnswered ifFalse: [^true]
+    outputs := (done data at: "outputs" ifAbsent: [nil]) match: [
+      all :: Dictionary -> all;
+      _ -> #{}
+    ]
+    (AnswerObject in: (self textAt: "text" in: outputs)) match: [
+      said :: Dictionary ->
+        #("doneBy", "duplicateOf")
+          anySatisfy: [:key :: String | (said at: key ifAbsent: [nil]) notNil];
+      _ -> false
+    ]
+
+  /// As `EarlierLooks isOwnWork:in:`.
+  isOfFactoryItself: created :: Dictionary -> Boolean =>
+    (AutomationKey in: created) match: [
+      key :: AutomationKey -> key issue isNil;
+      _ -> false
+    ]
+
+  // --- What people say at any time ---
+  talked: event :: JournalEvent -> NeedsFold =>
+    event kind match: [
+      #InstructionGiven -> self instructed: event;
+      #StopAsked -> self withPause: (self need: #pause cause: #other why: "" in: event);
+      #StopEnded -> self stopEnded: event;
+      _ -> self
+    ]
+
+  /// Several in a row are one hint.
+  instructed: event :: JournalEvent -> NeedsFold =>
+    (self.pending anySatisfy: [:n :: TaskNeed | n act =:= #instruction]) ifTrue: [^self]
+    text := self textAt: "text" in: event data
+    self withPending: (self.pending
+      add: (self need: #instruction cause: #information why: text in: event)
+    )
+
+  stopEnded: event :: JournalEvent -> NeedsFold =>
+    pause := self.pause ifNil: [^self]
+    (self textAt: "how" in: event data) =:= "withdrawn" ifTrue: [^self withPause: nil]
+    // What it was told meanwhile says what the pause was for.
+    isTold := self.pending anySatisfy: [:n :: TaskNeed | n act =:= #instruction]
+    self withPause: nil
+      |> withPending: (isTold ifTrue: [self.pending] ifFalse: [self.pending add: pause])
+
+  // --- The steps of the work ---
+  stepped: event :: JournalEvent -> NeedsFold =>
+    own := self actIn: event
+    now := own isNil
+      ifTrue: [self settledBy: event]
+      ifFalse: [self doing: (own ifNil: [TaskNeed new]) in: event]
+    now noted: event
+
+  /// What a person did with `event`, if the hold that it is about comes with the next one, or nil.
+  actIn: event :: JournalEvent -> TaskNeed | Nil =>
+    d := event data
+    event kind match: [
+      #WentBack -> self need: #back cause: #result why: (self textAt: "reason" in: d) in: event;
+      #TokensAllowed -> self need: #tokens cause: #tokens why: "" in: event;
+      #DependencyFound ->
+        ((self textAt: "state" in: d) =:= "dropped" and: [d includesKey: "who"])
+          ifTrue: [self need: #without cause: #other why: (self textAt: "how" in: d) in: event]
+          ifFalse: [nil];
+      _ -> nil
+    ]
+
+  doing: own :: TaskNeed in: event :: JournalEvent -> NeedsFold =>
+    // Its own hold isn't over yet, so without a retry it says nothing of an earlier one.
+    isHeld := event held > 0 or: [own act =:= #back]
+    before := (event isRetry or: [event holds isNotEmpty])
+      ifTrue: [self settledBy: event]
+      ifFalse: [self]
+    // An instruction or a pause that led to it is the same need.
+    all := isHeld ifTrue: [before needs] ifFalse: [before needs ++ before pending]
+    // It was tried again without this, and was stuck for the same at once.
+    isRepeat := isHeld and: [event holds isNotEmpty and: [all last cause =:= own cause]]
+    kept := isRepeat ifTrue: [all take: all size - 1] ifFalse: [all]
+    before withNeeds: kept
+      |> withPending: #(own)
+      |> withPause: (isHeld ifTrue: [nil] ifFalse: [before pause])
+      |> withUndecided: nil
+
+  /// With what is known once the work goes on with `event`.
+  settledBy: event :: JournalEvent -> NeedsFold =>
+    found := self holdsIn: event
+    found isEmpty ifTrue: [^self withNeeds: self.needs ++ self.pending |> withPending: #()]
+    first := self take: found first in: event
+    self withNeeds: self.needs ++ first ++ found rest |> withPending: #()
+
+  /// Each time that it was stuck since the step before.
+  holdsIn: event :: JournalEvent -> List(TaskNeed) =>
+    who := self whoRetried: event
+    known := event holds collect: [:h :: Dictionary |
+      // Somebody without a name may have had it go on, unless it can do that by itself.
+      canGoOn := #("signIn", "needs", "containers") includes: (h at: "kind" ifAbsent: [""])
+      act := (who isNil and: [canGoOn]) ifTrue: [#fixed] ifFalse: [#retry]
+      need := self
+        need: act
+        cause: (NeedCauses ofHold: h after: self.last)
+        why: (self textAt: "why" in: h)
+        in: event
+      need withWho: (who ifNil: [""])
+    ]
+    known isEmpty ifFalse: [^self withoutRepeats: known]
+    lacksServers := event data includesKey: "serversMissing"
+    who isNil ifFalse: [
+      cause := lacksServers ifTrue: [#right] ifFalse: [NeedCauses after: self.last]
+      why := self textAt: "serversMissing" in: event data
+      ^#((self need: #retry cause: cause why: why in: event) withWho: who)
+    ]
+    // Nobody let it go on, so what it lacked was there again; or it was a pause.
+    event held =:= 0 ifTrue: [^#()]
+    (self.pause notNil or: [self.pending isNotEmpty]) ifTrue: [^#()]
+    #(self need: #fixed cause: #right why: "" in: event)
+
+  /// Without those that are as the one before: it was tried again, and stuck for the same before it
+  /// made a step.
+  withoutRepeats: found :: List(TaskNeed) -> List(TaskNeed) =>
+    kept :: List(TaskNeed) := #()
+    found do: [:n :: TaskNeed |
+      isSame := kept isNotEmpty and: [kept last cause =:= n cause and: [kept last why =:= n why]]
+      isSame ifFalse: [kept := kept add: n]
+    ]
+    kept
+
+  whoRetried: event :: JournalEvent -> String | Nil =>
+    (event data at: "retried" ifAbsent: [nil]) match: [
+      askers :: List -> askers isEmpty
+        ifTrue: [nil]
+        ifFalse: [
+          askers last match: [
+            a :: Dictionary -> self textAt: "who" in: a;
+            _ -> ""
+          ]
+        ];
+      _ -> nil
+    ]
+
+  /// `hold` with what was done about it before. A pause before it was another thing.
+  take: hold :: TaskNeed in: _event :: JournalEvent -> List(TaskNeed) =>
+    paused := self.pending select: [:n :: TaskNeed | n act =:= #pause]
+    others := self.pending reject: [:n :: TaskNeed | n act =:= #pause]
+    others isEmpty ifTrue: [^paused add: hold]
+    act := others last
+    paused add: (act withCause: (hold cause =:= #other ifTrue: [act cause] ifFalse: [hold cause])
+      |> withWhy: (hold why isEmpty ifTrue: [act why] ifFalse: [hold why])
+    )
+
+  /// What the later steps need to know of `event`.
+  noted: event :: JournalEvent -> NeedsFold =>
+    d := event data
+    event kind match: [
+      #TaskCreated ->
+        self withNumber: event number
+          |> withFactory: event factory
+          |> withIsApart: (self isOfFactoryItself: d)
+          |> withBlueprint: (d at: "blueprint" ifAbsent: [nil]);
+      #MissionCreated -> self withIsApart: true;
+      #StageEntered -> self entering: (self textAt: "stage" in: d);
+      #RunTurnCompleted -> self worked: d;
+      #StageCompleted -> self withDone: event;
+      #GateOpened ->
+        self withGate: (AskedGate in: event of: self.blueprint before: self.gate)
+          |> withUndecided: nil;
+      #GateAnswered -> self answered: event;
+      _ -> self
+    ]
+
+  entering: stage :: String -> NeedsFold =>
+    isBack := self.entered includes: stage
+    (isBack ifTrue: [self decided] ifFalse: [self]) withUndecided: nil
+      |> withGate: nil
+      |> withStage: stage
+      |> withEntered: (isBack ifTrue: [self.entered] ifFalse: [self.entered add: stage])
+      |> withIsAnswered: false
+
+  /// The stage goes on with its work in the same session.
+  worked: d :: Dictionary -> NeedsFold =>
+    isSame := (self textAt: "purpose" in: d) =:= "stage"
+      and: [(self textAt: "stage" in: d) =:= self.stage]
+    isSame ifTrue: [self decided] ifFalse: [self]
+
+  /// What a person said about an approval was no yes.
+  decided -> NeedsFold =>
+    need := self.undecided ifNil: [^self]
+    self withNeeds: (self.needs add: need) |> withUndecided: nil
+
+  answered: event :: JournalEvent -> NeedsFold =>
+    gate := self.gate ifNil: [^self]
+    d := event data
+    isMerged := (d at: "merged" ifAbsent: [false]) =:= true
+    isOfService := isMerged or: [(d at: "main" ifAbsent: [false]) =:= true]
+    // One yes of several, or the service saw for itself that nobody has to answer.
+    (event isStillOpen or: [isOfService and: [gate isMerge not]]) ifTrue: [^self]
+    text := self textAt: "answer" in: d
+    need := self need: #answer cause: gate cause why: gate why in: event
+    here := self withIsAnswered: true |> withAnswer: text
+    gate isApproval ifTrue: [
+      isYes := (PersonWord isYes: text) or: [text =:= Approvals yes]
+      ^here
+        withUndecided: (isYes ifTrue: [nil] ifFalse: [need withWhy: (text take: TaskNeed maxWhy)])
+    ]
+    gate isCounted ifTrue: [^here]
+    here withNeeds: (here needs add: need) |> withGate: (gate withIsCounted: true)
+
+  // --- The end ---
+  ended: event :: JournalEvent -> NeedsFold =>
+    d := event data
+    now := event kind match: [
+      #TaskCompleted -> [
+        isNo := (Approvals isDrop: self.answer)
+          or: [self.answer trim lowercase matchesRegex: "(?s)^no\\b.*"]
+        settled := self settledBy: event
+        isNo ifTrue: [settled decided] ifFalse: [settled]
+      ] value;
+      #TaskCancelled -> self cancelled: event;
+      _ -> [
+        settled := self settledBy: event
+        why := self textAt: "reason" in: d
+        settled withNeeds: (settled needs add: (self need: #ended cause: #other why: why in: event))
+      ] value
+    ]
+    now withEnd: event |> withPause: nil |> withUndecided: nil
+
+  /// It is one need with what the task was stuck for, or was asked, at that moment.
+  cancelled: event :: JournalEvent -> NeedsFold =>
+    reason := self textAt: "reason" in: event data
+    isOfMission := reason startsWith: "cancelled with its mission"
+    act := isOfMission ifTrue: [#ended] ifFalse: [#cancel]
+    holds := event holds isEmpty ifTrue: [#()] ifFalse: [self holdsIn: event]
+    holds isEmpty ifTrue: [^self cancelled: event as: act]
+    settled := self settledBy: event
+    known := settled needs
+    final := known last withAct: act |> withWho: (self textAt: "who" in: event data)
+    settled withNeeds: ((known take: known size - 1) add: final)
+
+  /// The same if the journal doesn't say what the task was stuck for.
+  cancelled: event :: JournalEvent as: act :: NeedAct -> NeedsFold =>
+    isStuck := event held > 0 and: [self.pause isNil]
+    // What a person said about a stuck task before is the same need.
+    kept := isStuck ifTrue: [self.needs] ifFalse: [self.needs ++ self.pending]
+    asked := self hasOpenGate ifTrue: [self.gate] ifFalse: [nil]
+    need := asked match: [
+      gate :: AskedGate -> self need: act cause: gate cause why: gate why in: event;
+      _ -> [
+        cause := isStuck ifTrue: [NeedCauses after: self.last] ifFalse: [#other]
+        self need: act cause: cause why: "" in: event
+      ] value
+    ]
+    self withNeeds: (kept add: need) |> withPending: #()
+
+  /// Whether the last step was a question.
+  hasOpenGate -> Boolean =>
+    last := self.last
+    last notNil and: [last kind =:= #GateOpened or: [self.undecided notNil]]
+
+  // --- Records ---
+  need: act :: NeedAct
+      cause: cause :: NeedCause
+      why: why :: String
+      in: event :: JournalEvent -> TaskNeed =>
+    TaskNeed new: #{
+      #act => act,
+      #cause => cause,
+      #why => (why take: TaskNeed maxWhy),
+      #who => (self textAt: "who" in: event data),
+      #record => event eventId,
+      #at => event timestamp
+    }
+
+  textAt: key :: String in: d :: Dictionary -> String =>
+    (d at: key ifAbsent: [nil]) match: [
+      s :: String -> s;
+      _ -> ""
+    ]
