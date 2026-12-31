@@ -3291,28 +3291,44 @@ a worker that writes to the tracker has no titles.
 
 **Setup** (<http://127.0.0.1:8630/config>) shows what the service does with a task, who does
 it, and what they may do. Nothing can be changed there: the definition stays in its repository.
+It has three tabs: *Stages*, *Agents and access* (`/config/agents`), and *Automations and limits* (`/config/limits`). An older address with
+`#workers` or `#secrets` leads to the right tab.
 Each stage has a box, with a small one in it for each of its parts. A click on one shows all of it below, and its address,
 such as `/config?stage=build/code`, leads there again. Each agent is one row of a table, which opens on a click. An agent with a problem is open
-from the start, and a stage with one says *problem* in its box. The page shows
+from the start, and a stage with one says *problem* in its box.
+
+Above the tabs, whichever is open, the page shows
 
 - **what is wrong**, at the top: where, and what to do. That is a definition that can't be used, a
   secret that isn't set, and all else that `status` says;
-- **the definition**: whether the files as they are now are in use, and since when. If the changed
+- **the definition**: its name, its folder and when it was loaded. If the changed
   files can't be used, the page says so and shows the version that open tasks continue with. If there is
-  none, it shows as much of the files as can be read;
+  none, it shows as much of the files as can be read.
+
+*Stages* shows what the definition says it is for, and
+
 - **the stages** of a task: who does each, its *Instructions*, *Input* and *Output*, the *Entry checks* (`entryChecks`, before the work begins)
   and *Exit checks* (`exitChecks`, when its work is done) with what follows if one fails, the *Questions* that it may ask you, what it *Waits for*, the *Approval* that it always asks for, and what comes *Next*. A stage whose agent gives
   *Results* has those in place of *Next*, each with where it leads. A stage with parts shows their order, and each way that doesn't lead
   to the next part. The repository of a check is named if the definition has more than one. A text with a line at its side is
-  quoted from the definition, and most of those are written for the agent;
+  quoted from the definition, and most of those are written for the agent.
+
+*Agents and access* shows
+
 - **the agents**, a table: the stages that each works in, what it may do by the permissions file, its agent program and model, and its keys.
   Opened, a row shows its MCP servers, skills, plugins, instructions and the commands that it may run. Agents that no stage uses are one line below;
 - **what is done without an agent**, a table *Done by Willow and GitHub* (or *GitLab*): such as the push, the merge and what GitLab Duo writes. *Asks you* says
   when you are asked first, by the permissions and the definition together;
-- **the keys**: each where it is used, with whether it is set. Keys that nothing uses are listed as *Not used*;
+- **the keys**: each where it is used, with whether it is set. Below *Keys and repositories* are those that nothing uses, the repositories of the
+  definition, and which keys and repositories it [can use](#what-the-definition-may-use);
 - **what the service may change**: where it may push, and write in Linear;
-- **what comes from other repositories**, at which commit, and whether it is fetched;
-- **the settings**, each with a name, its variable, whether it is the default, and the versions.
+- **what comes from other repositories**, at which commit, and whether it is fetched.
+
+*Automations and limits* shows
+
+- **the automations**: what each starts, and when;
+- **the settings**, each with a name, its variable, whether it is the default, the versions and the format of the definition, and what in the
+  definition this version ignores.
 
 A change of the definition shows when you load the page again. A task keeps the stages it was started
 with, and its page says so if Setup shows newer ones.
