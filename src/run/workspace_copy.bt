@@ -1,0 +1,61 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// WorkspaceCopy — a copy of the workspace for an agent that only reads, so that it can run builds
+/// and tests although its commands can't write in the workspace itself; see `SandboxRules`.
+///
+/// Each attempt gets a new one, and `RunGuard` deletes it afterwards. What is in it is the agent's
+/// work. **So the service runs nothing in it, git included, and reads nothing from it.**
+///
+/// ## Examples
+/// <!-- btskip: needs a workspace -->
+/// ```beamtalk
+/// WorkspaceCopy of: "/data/workspaces/t-1" at: "/data/copies/t-1" timeout: 600000
+/// ```
+typed Object subclass: WorkspaceCopy
+
+  /// Runs in the workspace: as long as it copies, `WorkspaceScan` finds it there, and no other
+  /// agent starts. Where the file system can do it, the files share their space until one is
+  /// changed. Links stay links.
+  class script -> String =>
+    System osPlatform =:= "linux"
+      ifTrue: ["cp -a --reflink=auto . ""$1/"" 2>&1 && chmod 700 ""$1"""]
+      ifFalse: ["cp -ac . ""$1/"" 2>&1 && chmod 700 ""$1"""]
+
+  /// Makes the copy `path` of `workspace` in place of an earlier one, and answers its path, or why
+  /// that didn't work.
+  class of: workspace :: String
+      at: path :: String
+      timeout: ms :: Integer -> Result(String, String) =>
+    above := File parentDirectory: path
+    (File mkdirAll: above) isError ifTrue: [^Result error: "can't make the directory {above}"]
+    (TruePath of: above) =:= above
+      ifFalse: [^Result error: "{above} is a link or lies behind one, which is not followed"]
+    (TreeRemoval delete: path) match: [
+      Result ok: _ -> nil;
+      Result error: e -> [^Result error: (e hint ifNil: [e message])] value
+    ]
+    made := self run: "umask 077; mkdir ""$1"" 2>&1" with: path in: "/" timeout: ms
+    copied := made
+      andThen: [:_ :: String | self run: self script with: path in: workspace timeout: ms]
+    copied match: [
+      Result ok: _ -> Result ok: path;
+      Result error: why -> [
+        // Half of one would only mislead, and takes space.
+        (TreeRemoval delete: path) match: [
+          Result ok: _ -> nil;
+          Result error: e -> Logger warning: "copy of a workspace: {e hint}"
+        ]
+        Result error: "the working copy can't be copied to {path}: {why}"
+      ] value
+    ]
+
+  class run: script :: String
+      with: path :: String
+      in: dir :: String
+      timeout: ms :: Integer -> Result(String, String) =>
+    runner := LocalRunner new: #{#root => (File parentDirectory: path), #timeoutMs => ms}
+    out := runner run: "/bin/sh" args: #("-c", script, "sh", path) in: dir
+    out succeeded ifTrue: [^Result ok: path]
+    lines := out output trim lines asList
+    Result error: (lines isEmpty ifTrue: ["cp failed"] ifFalse: [lines first])
