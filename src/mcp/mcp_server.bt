@@ -1,0 +1,98 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// McpServer — speaks the Model Context Protocol, as a server that has tools and nothing else.
+///
+/// It only knows the protocol: which message wants what, and how an answer looks. It has no
+/// connection, and calls no tool. What the tools are, who may call them and what they answer is up
+/// to whoever uses it, such as `AgentReads` for the agents of a task.
+///
+/// A message is one line of JSON, as MCP has it for programs that are spoken to by their standard
+/// input. Nothing of a message that can't be read is said in the answer.
+typed Value subclass: McpServer
+  field: name :: String
+  field: version :: String = "1"
+  /// What the client may tell its model of all the tools together.
+  field: instructions :: String = ""
+  field: tools :: List(McpTool) = #()
+
+  /// The versions of the protocol in which nothing differs that is used here, the newest first.
+  class versions -> List(String) =>
+    #("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+
+  read: line :: String -> McpRequest =>
+    given := (Json parse: line) match: [
+      Result ok: found -> found;
+      Result error: _ -> ^self no: -32700 because: "this is not JSON" to: nil
+    ]
+    given match: [
+      #{"jsonrpc" => "2.0", "method" => method :: String, "id" => id :: String} ->
+        self on: method with: (self parametersIn: given) id: id;
+      #{"jsonrpc" => "2.0", "method" => method :: String, "id" => id :: Integer} ->
+        self on: method with: (self parametersIn: given) id: id;
+      // A notification, such as that the client is ready, or an answer that nobody asked for.
+      #{"jsonrpc" => "2.0"} -> self silence;
+      _ -> self no: -32600 because: "this is not a request" to: nil
+    ]
+
+  parametersIn: given :: JsonValue -> Dictionary =>
+    given match: [
+      #{"params" => all :: Dictionary} -> all;
+      _ -> #{}
+    ]
+
+  on: method :: String with: given :: Dictionary id: id :: JsonValue -> McpRequest =>
+    method match: [
+      "initialize" -> self say: (self welcome: given) to: id;
+      "ping" -> self say: #{} to: id;
+      "tools/list" ->
+        self say: #{"tools" => (self.tools collect: [:t :: McpTool | t asJson])} to: id;
+      "tools/call" -> self call: given id: id;
+      _ -> self no: -32601 because: "this server has no such method" to: id
+    ]
+
+  /// The client's version if it is known here, else the newest one that is.
+  welcome: given :: Dictionary -> Dictionary =>
+    wanted := given at: "protocolVersion" ifAbsent: [""]
+    version := McpServer versions
+      detect: [:v :: String | v =:= wanted]
+      ifNone: [McpServer versions first]
+    base :: Dictionary := #{
+      "protocolVersion" => version,
+      "capabilities" => #{"tools" => #{}},
+      "serverInfo" => #{"name" => self.name, "version" => self.version}
+    }
+    self.instructions isEmpty
+      ifTrue: [base]
+      ifFalse: [base at: "instructions" put: self.instructions]
+
+  call: given :: Dictionary id: id :: JsonValue -> McpRequest =>
+    wanted := given at: "name" ifAbsent: [""]
+    tool := self.tools detect: [:t :: McpTool | t name =:= wanted] ifNone: [nil]
+    tool isNil ifTrue: [^self no: -32602 because: "this server has no such tool" to: id]
+    arguments := given match: [
+      #{"arguments" => all :: Dictionary} -> all;
+      _ -> #{}
+    ]
+    McpRequest new: #{#what => #call, #id => id, #tool => tool name, #arguments => arguments}
+
+  /// The message with what a tool answered. An error is one that the model is to read.
+  answer: found :: Result(String, String) to: request :: McpRequest -> String =>
+    {text, isError} := found match: [
+      Result ok: said -> {said, false};
+      Result error: why -> {why, true}
+    ]
+    content := #{"content" => #(#{"type" => "text", "text" => text}), "isError" => isError}
+    (self say: content to: request id) text
+
+  // --- Messages ---
+  silence -> McpRequest => McpRequest new: #{#what => #nothing}
+
+  say: result :: Dictionary to: id :: JsonValue -> McpRequest =>
+    self message: #{"jsonrpc" => "2.0", "id" => id, "result" => result}
+
+  no: code :: Integer because: why :: String to: id :: JsonValue -> McpRequest =>
+    self message: #{"jsonrpc" => "2.0", "id" => id, "error" => #{"code" => code, "message" => why}}
+
+  message: all :: Dictionary -> McpRequest =>
+    McpRequest new: #{#what => #said, #text => (Json generate: all)}
