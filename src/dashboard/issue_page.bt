@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /// IssuePage — one task for a person: its text, how far it is, what it asks, and what has
-/// happened. It has no field to type in, since questions are answered in the inbox.
+/// happened. What it asks is answered here as in the inbox; see `QuestionBox`.
 ///
 /// ## Examples
 /// <!-- btskip: needs a running dashboard -->
@@ -32,8 +32,53 @@ typed Object subclass: IssuePage
       frame: (LivePage join: (self shell: false) around: pieces)
       title: title
       inbox: inbox
-      reload: (view isOpen ifTrue: ["/tasks/{id}"] ifFalse: [nil])
+      reload: ((view isOpen and: [(self isTyping: view inbox: inbox in: context) not])
+        ifTrue: ["/tasks/{id}"]
+        ifFalse: [nil]
+      )
       under: (Crumbs task: view in: context)
+
+  /// What `inbox` has of this task.
+  class itemsOf: view :: TaskView in: inbox :: Inbox -> List(InboxItem) =>
+    inbox items select: [:i :: InboxItem | i isTask and: [i id =:= view id]]
+
+  /// Whether the page has a field for an answer. Then it must not reload.
+  class isTyping: view :: TaskView
+      inbox: inbox :: Inbox
+      in: context :: DashboardContext -> Boolean =>
+    (self itemsOf: view in: inbox)
+      anySatisfy: [:i :: InboxItem | (QuestionBox new: #{#context => context, #item => i}) hasField]
+
+  /// The page again after an answer that was refused, with what was typed. It doesn't change by
+  /// itself.
+  class refused: fields :: Dictionary(String, String)
+      code: code :: Integer
+      why: why :: String
+      view: view :: TaskView
+      context: context :: DashboardContext -> HTTPResponse =>
+    still := context withLive: nil
+    inbox := Inbox of: still
+    words := InboxAnswer wordsIn: fields
+    key := fields at: "key" ifAbsent: [""]
+    isThere := (self itemsOf: view in: inbox) anySatisfy: [:i :: InboxItem | i key =:= key]
+    typed := (isThere or: [words isEmpty])
+      ifTrue: [""]
+      ifFalse: [
+        "<label>What you wrote:<textarea rows=""4"" readonly>{Html escaped: words}</textarea></label>"
+      ]
+    alert := "<div class=""alert"" role=""alert"">{Html text: why}{typed}</div>"
+    pieces := self
+      pieces: view
+      inbox: inbox
+      in: still
+      typed: (isThere ifTrue: [words] ifFalse: [""])
+    (self
+      frame: alert ++ (LivePage join: (self shell: false) around: pieces)
+      title: "{view name} {view title}"
+      inbox: inbox
+      reload: nil
+      under: (Crumbs task: view in: still)
+    ) withStatus: code
 
   /// What is around the `pieces`: one more than there are of those.
   class shell: live :: Boolean -> List(String) =>
@@ -56,9 +101,16 @@ typed Object subclass: IssuePage
   class pieces: view :: TaskView
       inbox: inbox :: Inbox
       in: context :: DashboardContext -> List(String | List(String)) =>
+    self pieces: view inbox: inbox in: context typed: ""
+
+  /// With what a person has `typed` as an answer.
+  class pieces: view :: TaskView
+      inbox: inbox :: Inbox
+      in: context :: DashboardContext
+      typed: typed :: String -> List(String | List(String)) =>
     id := view id
     story := view digest story
-    items := inbox items select: [:i :: InboxItem | i isTask and: [i id =:= id]]
+    items := self itemsOf: view in: inbox
     cancel := view isOpen
       ifFalse: [RemovePage linkTo: "/tasks/{id}" label: "Delete the task …"]
       ifTrue: [
@@ -75,7 +127,11 @@ typed Object subclass: IssuePage
     links := SessionLinks of: view
     words := PageWords of: story in: context
     people := words people
-    way := view way collect: [:p :: StagePart | p withLogsBy: links]
+    // The question below has what the stage said about it.
+    isAsked := items anySatisfy: [:i :: InboxItem | i kind =:= #gate and: [i facts isNotEmpty]]
+    way := view way collect: [:p :: StagePart |
+      (isAsked ifTrue: [p withoutNoteNow] ifFalse: [p]) withLogsBy: links
+    ]
     #(
       "<div class=""top""><span class=""muted"">{self named: view factory}</span>{Html link: "/tasks/{id}/journal" label: "Full log and tokens"}</div>"
         ++ "<h1>{story heading html}</h1>" ++ story heading lines ++ (self text: view in: context),
@@ -84,7 +140,7 @@ typed Object subclass: IssuePage
         bar: (StageStrip task: way folded: (view gate notNil and: [view gate isNews]))
         for: people
       ) ++ (RefusedCause neededHtml: view),
-      self asks: items held: (HeldTurn of: view) refused: (RefusedCause htmlOf: view) in: context,
+      self answer: items typed: typed in: context,
       (self looks: view in: context)
         ++ (self
           rightNow: view live
@@ -132,6 +188,9 @@ typed Object subclass: IssuePage
     run := links current
     run isNil ifTrue: [^""]
     "<p class=""goto"">{Html link: (links pathOf: run) label: "The {run worker}'s session"}</p>"
+
+  /// The place in `pieces` of what the task asks.
+  class asksPlace -> Integer => 4
 
   /// The place in `pieces` of what changes from second to second. The log is after it.
   class rightNowPlace -> Integer => 5
@@ -200,13 +259,16 @@ typed Object subclass: IssuePage
       |> withCrumbs: crumbs
     DashboardReply html: 200 body: (frame page: "{title} - Willow" main: body)
 
-  /// All that was asked for, without the line that is the title already.
+  /// All that was asked for, once: without the line that is the title already, and without one that
+  /// says the same as the title of the issue.
   class text: view :: TaskView in: context :: DashboardContext -> String =>
     first := JournalReader firstOf: view id in: context journalDir
     whole := (first isNil ifTrue: [nil] ifFalse: [first data at: "prompt" ifAbsent: [nil]]) match: [
       s :: String -> (TaskTitle unmarked: s) trim;
       _ -> ""
     ]
+    heading := view digest story heading
+    heading saysMore ifTrue: [^self folded: whole]
     title := view digest story title
     lines := whole lines
     isSaid := lines isNotEmpty and: [(Excerpt line: lines first) =:= title]
@@ -222,100 +284,42 @@ typed Object subclass: IssuePage
       ]
       ifFalse: [shown]
 
-  class asks: items :: List(InboxItem) in: context :: DashboardContext -> String =>
-    self asks: items held: nil refused: "" in: context
-
-  /// Each question, with the way to where it is answered. A task that is held or has failed needs
-  /// no words, so its buttons are here, below what `held` says of it.
-  class asks: items :: List(InboxItem)
-      held: held :: HeldTurn | Nil
-      refused: refused :: String
+  /// What the task waits for a person with, each with its answers.
+  class answer: items :: List(InboxItem)
+      typed: typed :: String
       in: context :: DashboardContext -> String =>
     boxes := items collect: [:i :: InboxItem |
-      waited := Html waited: i since
-      since := waited =:= "now" ifTrue: ["just now"] ifFalse: ["for {waited}"]
-      head := "<small>{Html text: i label}, {since}</small>"
-      (i kind =:= #held and: [held notNil])
-        ifTrue: [self box: i held: held refused: refused head: head in: context]
-        ifFalse: [
-          follows := i facts select: [:fact |
-            {name, _} := fact
-            name =:= "What follows"
-          ]
-          advice := (follows collect: [:fact |
-            {name, value} := fact
-            "<p>{Html text: (i shownName: name)}: {Html text: value}</p>"
-          ]
-          ) join: ""
-          said := "<span>{head}<b>{PullLink in: i ask}</b>{advice}</span>"
-          (#(#held, #failed) includes: i kind)
-            ifTrue: [
-              "<div class=""ask held"">{said}{refused}{ItemForm wrap: (ItemForm buttons: i) for: i token: context token back: "issue"}</div>"
-            ]
-            ifFalse: [
-              i kind =:= #pull
-                ifTrue: ["<div class=""ask held"">{said}{self places: i}</div>"]
-                ifFalse: [
-                  i merge isNil
-                    ifTrue: [
-                      "<div class=""ask"">{said}<a class=""button first"" href=""/inbox?q={Html address: i key}"">Answer</a></div>"
-                    ]
-                    ifFalse: [self merge: i said: said token: context token]
-                ]
-            ]
-        ]
+      box := QuestionBox new: #{
+        #context => context,
+        #item => i,
+        #back => "issue",
+        #isLive => context live notNil,
+        #words => typed
+      }
+      "<section class=""ask whole"" aria-label=""Question"">{self headOf: i}{box html}</section>"
     ]
     boxes join: ""
 
-  /// The same main button as in the inbox. All other answers are there.
-  class merge: item :: InboxItem said: said :: String token: token :: String -> String =>
-    merge := item merge ifNil: [^""]
-    form := merge answer isNil
-      ifTrue: [""]
-      ifFalse: [ItemForm wrap: "" for: item token: token back: "issue"]
-    why := item why
-    reason := why isNil ifTrue: [""] ifFalse: [Markdown box: why]
-    "<div class=""ask held merge"">{said}{reason}"
-      ++ (MergePane new: #{#merge => merge, #form => (ItemForm idOf: item)}) html ++ form
-      ++ "<p class=""answers"">{Html link: "/inbox?q={Html address: item key}" label: "Ask or say what has to change …"}</p></div>"
+  class headOf: item :: InboxItem -> String =>
+    waited := Html waited: item since
+    since := waited =:= "now" ifTrue: ["just now"] ifFalse: ["for {waited}"]
+    "<small>{Html text: item label}, {since}</small>"
 
-  class places: item :: InboxItem -> String =>
-    lines := item facts select: [:fact |
-      {name, _} := fact
-      name =:= "Open comments"
+  /// The questions of a mission, each with the way to where it is answered.
+  class asks: items :: List(InboxItem) -> String =>
+    boxes := items collect: [:i :: InboxItem |
+      follows := i facts select: [:fact |
+        {name, _} := fact
+        name =:= "What follows"
+      ]
+      advice := (follows collect: [:fact |
+        {name, value} := fact
+        "<p>{Html text: (i shownName: name)}: {Html text: value}</p>"
+      ]
+      ) join: ""
+      "<div class=""ask""><span>{self headOf: i}<b>{PullLink in: i ask}</b>{advice}</span><a class=""button first"" href=""/inbox?q={Html address: i key}"">Answer</a></div>"
     ]
-    (lines collect: [:fact |
-      {_, value} := fact
-      "<p>{Html places: (value split: "\n")}</p>"
-    ]
-    ) join: ""
-
-  /// Whose turn it is, what is wrong, and what to do next. `refused` is what was not allowed, if
-  /// that is why.
-  class box: item :: InboxItem
-      held: held :: HeldTurn
-      refused: refused :: String
-      head: head :: String
-      in: context :: DashboardContext -> String =>
-    check := held check
-    printed := check isNil ifTrue: [""] ifFalse: [check brief]
-    whole := check isNil
-      ifTrue: [""]
-      ifFalse: ["<a class=""button"" href=""{Html escaped: check record}"">See all output</a>"]
-    why := held why
-    reason := why isNil ifTrue: [""] ifFalse: [Markdown box: (PullLink markdownIn: why)]
-    spent := held spent collect: [:fact |
-      {name, value} := fact
-      "<h3>{Html text: (item shownName: name)}</h3><div class=""text"">{Html text: value}</div>"
-    ]
-    buttons := ItemForm buttons: item with: whole
-    "<div class=""ask held""><p class=""turn"">{Html text: held turn}</p>{head}<b>{self asked: item}</b>{printed}{reason}{refused}{spent join: ""}{self steps: held steps}"
-      ++ (ItemForm
-        wrap: (ItemForm tokens: item) ++ buttons
-        for: item
-        token: context token
-        back: "issue"
-      ) ++ "</div>"
+    boxes join: ""
 
   /// With a link if it begins with the name of an issue whose address is known.
   class asked: item :: InboxItem -> String =>

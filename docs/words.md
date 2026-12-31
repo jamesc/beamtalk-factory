@@ -108,7 +108,7 @@ them, so that you find one from the other.
 | Question | cause: an agent asked, or Willow asked something that the definition doesn't have | `question` |
 | Other reason | cause: none of these, or the full log doesn't say it | `other` |
 | Home | the first page: what needs you, what is in progress and what has ended | `/` |
-| Inbox | the page where you answer | `/inbox` |
+| Inbox | the page with all that needs you. A task's own page takes the answer to its question too | `/inbox` |
 | Setup | the page with the stages, the agents and the settings | `/config` |
 
 *Your turn* is not a step: it says that the task needs you.
@@ -173,7 +173,10 @@ check, a result with `returnsFindings`, and `not-pushed`, `declined`, `was-neede
 | Open pull request #7 | shows it on GitHub | |
 | Merge #7 on GitHub | leads there, and you merge it. *Approve and merge #7 on GitHub* if an approval is missing there | |
 | Merge #7 | is your yes, and Willow merges. *Agree to merge #7* if other people have to say yes too | `willow answer` |
-| Ask or say what has to change | opens the field at the question of a merge, for a question, for what to wait for and for what has to change | `willow answer` |
+| Ask for changes … | puts the cursor into the field below a question, for a question of your own, for what to wait for and for what has to change | `willow answer` |
+| Something else … | the same where the question isn't whether the work may go on, such as *Which exchange rate?* The field says *Ask something, or answer in your own words* there | `willow answer` |
+| Send | sends what is in that field | `willow answer` |
+| Read the whole plan, It changes or adds 4 files | opens the rest of a plan that you are asked about, and the files that it names | |
 | Don't merge … | the answer of the definition that ends the task without a merge. With several of these, each has its own words | `willow answer` |
 | Yes, send this answer | sends an answer that ends the task, after you were asked once more | `willow answer` |
 | Refresh | loads the page again | |
@@ -264,11 +267,16 @@ JSON stay; `InboxItem factWords` has what the pages show for them. A new one goe
 The question of a merge has the heading *Merge "Low stock badge"?* and shows how the pull request stands: *Pipeline*, *Reviews*, *Open threads*,
 *Conflicts*, *Approvals*, and when Willow *Last checked* it. What Willow can't see it says so, such as who has reviewed the last commit.
 
+A question looks the same on the page of its task, and is answered there too. From top to bottom: the question, what you approve, what your yes does
+besides, one row of buttons, and one field, *Ask something, or say what to change*. What your yes does besides stands there only if it is so:
+*Your yes also covers pushing `ci.yml`*, *Yes also starts GitLab Duo's session, which uses GitLab credits*, or, if the work can go another way,
+*After your yes the task can start …*. What ends the task is a link at the end of the row. No text stands there twice.
+
 A question that was settled elsewhere has the heading *No longer needs you* in its place, and why below it: *Task 12 was cancelled in the
 terminal*, *Task 12 was answered by ann: yes*. While its task is being cancelled the heading is *Being cancelled*. It has no buttons but *Show the
 next one*, or *Close* if there is none.
 
-Above the next question, *What you wrote for it* has the words for one that is gone.
+Above the next question, *What you wrote for it* has the words for one that is gone. On the page of the task it is *What you wrote and didn't send*.
 
 ## Links
 

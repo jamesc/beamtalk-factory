@@ -3267,9 +3267,9 @@ the commit, the changed files, how the checks ended, and the diff.
 
 The pages use few words, each for one thing. [docs/words.md](docs/words.md) has them, with those that the files and the JSON use for the same.
 
-You answer right there. Where the factory knows the answers there are buttons, and
+You answer right there, or on the page of the task, which shows the same question. At a plan you see its first section, and *Read the whole plan* has the rest. Where the factory knows the answers there are buttons, and
 otherwise a field for your own words, which go to the agent as you typed them. If you write a question where
-a decision is asked for, the page of the task shows what an agent answers, and the task still waits for your answer. Else the next
+a decision is asked for, the page of the task shows what an agent answers, you stay on the page where you asked, and the task still waits for your answer. Else the next
 question shows, with a line that says what was sent for which task. An answer
 belongs to the question that its page showed. If that doesn't need one any more, nothing is sent,
 and the page gives you back what you wrote.
@@ -3296,7 +3296,8 @@ that starts a task is there too.
 
 **What a task is about** stands beside its number on every page, in `willow status` and in the JSON API
 (`title`, `issues`, `summary`). If its text only names an issue of Linear, such as `Do BT-12`, that is the title of the issue, with
-its name as a link. A task with words of its own keeps them, with the title of the issue below. The page of the
+its name as a link. If the text says something about an issue, the pages have the title of the issue first and your words below it. An issue that
+Willow made from your words is the title alone, and your words come back if somebody renames it. The page of the
 task also has a summary: what the first stage understood, and until then how the description of the issue begins. The service reads the issue soon after
 the start, with the key that the operator's permissions name for the tracker. The task never waits for that, and no agent is asked. A definition without
 a worker that writes to the tracker has no titles.
@@ -3340,8 +3341,8 @@ marked with `Last time:` and drawn weaker. The bar has the stages of the bluepri
 split into those: its name is above its part of the bar, and theirs are below it, tied together by a line. It is done, under way, needs you or is still to come as they are,
 and what is still to come is hollow. Stages deeper than that aren't shown, but the one under way is named, as in
 `middle: two`. In lists, in the inbox and on a phone there are only the stages of the blueprint itself, and the
-one under way is named with them: `triage: look`. Below that is its question, if it has one, with the way
-to the inbox, what goes on [right now](#the-log-on-the-page-of-a-task), and what has happened. On the left is the stage, once for as long as the task is in it; if it comes back, that is a
+one under way is named with them: `triage: look`. Below that is its question, if it has one, and you
+can answer it there as in the inbox, what goes on [right now](#the-log-on-the-page-of-a-task), and what has happened. On the left is the stage, once for as long as the task is in it; if it comes back, that is a
 new block (`2nd time`). Then comes who: the agent of the stage by its name, the foreman (the agent that checks results and picks the next stage), the service, you or
 the person's name, and GitHub or GitLab. Then what they did, and when. A result that is
 [checked](#a-result-for-each-stage-checked-by-the-foreman) comes first, also one that was sent back, and what was

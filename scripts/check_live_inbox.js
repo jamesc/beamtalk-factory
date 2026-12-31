@@ -159,7 +159,20 @@ const journal = async (page, id) => (await page.request.get(`http://127.0.0.1:${
   // Answered while this one had no connection.
   await page.fill(field, "For the second");
   await page.goto("about:blank");
-  await answer(other, "t-2", "Fine");
+  // This time on the task's own page, which a third one has open too.
+  const own = `http://127.0.0.1:${port}/tasks/t-2`;
+  const third = await open(browser, phone, own);
+  await third.locator(field).pressSequentially("Words on the task's page");
+  await other.goto(own);
+  await connected(other);
+  await other.fill(field, "Fine");
+  await picture(other, "on-the-task");
+  await other.click("text='Send'");
+  await other.waitForFunction(() => !document.querySelector("[name=key]"));
+  check("an answer on the task's page comes back to it", other.url().startsWith(own), other.url());
+  await third.waitForSelector("textarea[name=words]", { state: "detached" });
+  check("there too unsent words stay when the question is gone", (await kept(third)) === "Words on the task's page");
+  await third.context().close();
   await settled(idle).waitFor();
   await idle.waitForFunction(() => document.querySelector("[name=key]")?.value.startsWith("t-3:"), null, { timeout: 8000 });
   check("without words for it the next question comes by itself", (await idle.innerText("#pane-notices")).includes("was answered"));

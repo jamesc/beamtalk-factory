@@ -1,0 +1,378 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// QuestionBox — one thing that waits for a person, with its answers. The inbox and the page of the
+/// task show the same one, and both send its form to the inbox; see `InboxAnswer`.
+///
+/// From top to bottom: the question, what is to be approved, what a yes does besides, one row of
+/// buttons, and a field that opens with a click into it. The buttons stand outside the form, so
+/// that a live page can leave the form alone while somebody types.
+///
+/// ## Examples
+/// ```beamtalk
+/// (QuestionBox split: "May it go on?\nIt has two parts.") last // => "It has two parts."
+/// ```
+typed Value subclass: QuestionBox
+  field: context :: DashboardContext
+  field: item :: InboxItem
+  /// `issue` on the page of the task, which comes next then. Else "".
+  field: back :: String = ""
+  field: isLive :: Boolean = false
+  /// What was typed, if it was refused.
+  field: words :: String = ""
+
+  /// A headline has not more characters.
+  class headSize -> Integer => 200
+
+  /// Longer facts are folded.
+  class factSize -> Integer => 600
+
+  /// `text` as a headline and the rest: the first line, or if that is long its first sentence. The
+  /// headline is empty if that is long too.
+  class split: text :: String -> Tuple(String, String) =>
+    lines := text trim lines
+    lines isEmpty ifTrue: [^{"", ""}]
+    first := Excerpt line: lines first
+    rest := (lines rest join: "\n") trim
+    first size <= self headSize ifTrue: [^{first, rest}]
+    said := self sentenceOf: lines first trim
+    said size > self headSize
+      ifTrue: [{"", text trim}]
+      ifFalse: [{Excerpt line: said, (text trim drop: said size) trim}]
+
+  /// Up to the first mark that ends a sentence and has a capital letter after it.
+  class sentenceOf: line :: String -> String =>
+    line replaceRegex: "(?<=[.?!])\\s+(?=\\p\{Lu}).*\\z" with: ""
+
+  /// Room for what was typed for the question `key` that is gone. Only the browser has it; see
+  /// `Kept` in `live/priv`.
+  class keptFor: key :: String as: label :: String -> String =>
+    "<div class=""kept"" id=""kept:{Html escaped: key}"" phx-hook=""Kept"" phx-update=""ignore"" hidden><label>{label}<textarea rows=""4"" readonly></textarea></label></div>"
+
+  /// Each open comment has its address at the end of a line.
+  class shown: value :: String as: name :: String -> String =>
+    name match: [
+      "Open comments" -> Html places: (value split: "\n");
+      "What to do" -> InboxPage withCode: (Html text: value);
+      _ -> Html value: value
+    ]
+
+  // --- What kind of answer it takes ---
+
+  /// Whether a person can answer in words: `#no`, `#line` for a field that opens with a click,
+  /// `#open` where there is nothing else to choose, and `#beside` for words that go with a button.
+  field -> Symbol =>
+    self isAboutItem ifTrue: [^#no]
+    self isDuo ifTrue: [^#open]
+    self.item kind match: [
+      #push -> #line;
+      #gate ->
+        (self.item merge isNil and: [self.item answers isEmpty]) ifTrue: [#open] ifFalse: [#line];
+      #mission -> #beside;
+      _ -> #no
+    ]
+
+  /// Whether something can be typed in it, so that its page must not reload.
+  hasField -> Boolean =>
+    self field =/= #no or: [self.item kind =:= #limit or: [self tokens isNotEmpty]]
+
+  isDuo -> Boolean => self.item gate =:= DuoQuestion gate
+
+  /// No agent reads an answer to the service's own question about a work item.
+  isAboutItem -> Boolean => self.item gate =:= ItemWrites gate
+
+  tokens -> String => ItemForm tokens: self.item
+
+  // --- All of it ---
+  html -> String =>
+    turn := self.item turn match: [
+      said :: String -> "<p class=""turn"">{Html text: said}</p>";
+      _ -> ""
+    ]
+    {head, rest} := self parts
+    shown := self.item
+      withAsk: (head isEmpty ifTrue: ["The task asks you"] ifFalse: [head capitalize])
+    "{turn}<h2>{IssuePage asked: shown}</h2>{self read: rest}{self yes}{self answering}{self below}"
+
+  /// The question, once: a headline, and what it says besides.
+  parts -> Tuple(String, String) =>
+    text := self question
+    self.item merge isNil ifFalse: [^{self.item ask, ""}]
+    self.item isNews ifTrue: [^{self.item ask, text}]
+    self isDuo ifTrue: [
+      isWhole := self.item ask endsWith: (Excerpt line: text)
+      ^{self.item ask, (isWhole ifTrue: [""] ifFalse: [text])}
+    ]
+    self.item kind match: [
+      #push -> {self.item ask, ""};
+      #held -> {self.item ask, ""};
+      #mission -> {self.item ask, ""};
+      #limit -> {self.item ask, text};
+      #service -> {self.item ask, text};
+      _ -> QuestionBox split: text
+    ]
+
+  /// Without the names of the files, which stand below it.
+  question -> String =>
+    files := self.item yes plannedText
+    text := self.item question
+    files isEmpty ifTrue: [text trim] ifFalse: [(text replaceAll: files with: "") trim]
+
+  /// What a person has to read before they answer.
+  read: rest :: String -> String =>
+    why := self.item why ifNil: [""]
+    merge := self.item merge
+    // The headline has a part of the question.
+    isInQuestion := self.item kind =:= #gate
+      and: [merge isNil and: [self.item question includesSubstring: why]]
+    isSaid := self.item kind =:= #held or: [isInQuestion or: [rest includesSubstring: why]]
+    reason := isSaid ifTrue: [""] ifFalse: [self marked: why]
+    merge isNil ifFalse: [^"{(self mergePane: merge) warningHtml}{reason}"]
+    (self marked: rest) ++ reason ++ self plan ++ self hold ++ self pulls
+
+  marked: text :: String -> String => Markdown box: (PullLink markdownIn: text)
+
+  mergePane: merge :: MergeAsk -> MergePane =>
+    MergePane new: #{#merge => merge, #form => (ItemForm idOf: self.item)}
+
+  /// The plan that it is about: what comes first in it, and the rest folded.
+  plan -> String =>
+    self.item plan =:= 0 ifTrue: [^""]
+    view := (DashboardData view: self.context task: self.item id live: nil) ifNil: [^""]
+    text := PlanPage textAt: self.item plan of: view digest in: self.context
+    text trim isEmpty ifTrue: [^""]
+    parts := PlanText new: #{#text => text}
+    rest := parts rest
+    more := rest isEmpty
+      ifTrue: [""]
+      ifFalse: ["<details><summary>Read the whole plan</summary>{Markdown box: rest}</details>"]
+    "<div class=""reads"">{Markdown box: parts first}{more}{self files}</div>"
+
+  files -> String =>
+    names := self.item yes planned
+    names isEmpty ifTrue: [^""]
+    count := names size =:= 1 ifTrue: ["1 file"] ifFalse: ["{names size} files"]
+    items := names collect: [:path :: String | "<li><code>{Html text: path}</code></li>"]
+    "<details><summary>It changes or adds {count}</summary><ul>{items join: ""}</ul></details>"
+
+  /// What a held task waits for: the end of what a check printed, what was not allowed, what the
+  /// tokens were spent on, and what to do.
+  hold -> String =>
+    held := self.item held ifNil: [^""]
+    check := held check
+    printed := check isNil ifTrue: [""] ifFalse: [check brief]
+    why := self marked: (held why ifNil: [""])
+    spent := held spent collect: [:fact |
+      {name, value} := fact
+      "<h3>{Html text: (self.item shownName: name)}</h3><div class=""text"">{Html text: value}</div>"
+    ]
+    "{printed}{why}{self.item refused}{spent join: ""}{IssuePage steps: held steps}"
+
+  /// The way to look at each pull request before answering.
+  pulls -> String =>
+    urls := self.item pulls select: [:url :: String | Html isAddress: url]
+    links := urls
+      collect: [:url :: String | Html link: url label: (ForgeTerms openLabel: url of: urls size)]
+    links isEmpty ifTrue: [""] ifFalse: ["<p class=""pulls"">{links join: ""}</p>"]
+
+  /// What a yes does besides.
+  yes -> String =>
+    lines := self.item yes linesIn: self.context of: self.item factory
+    (lines collect: [:line :: String | "<p class=""also"">{line}</p>"]) join: ""
+
+  // --- The answers ---
+  answering -> String =>
+    self.item isBudget ifTrue: [^BudgetPage formIn: self.context typed: ""]
+    self.item kind =:= #service ifTrue: [^self again]
+    self.item kind =:= #pull ifTrue: [^""]
+    form := self kept: self form
+    note := self.item merge match: [
+      m :: MergeAsk -> "<p class=""muted"">{Html text: m note}</p>";
+      _ -> ""
+    ]
+    // Where the words are the answer, or go with one, they come before the buttons.
+    isAbove := self hasField and: [self field =/= #line]
+    isAbove ifTrue: ["{form}{self row}"] ifFalse: ["{self row}{note}{form}"]
+
+  again -> String =>
+    path := FactoryChoice
+      address: "/inbox?q={Html address: self.item key}"
+      of: (FactoryChoice chosenIn: self.context)
+    "<p class=""answers""><a class=""button first"" href=""{Html text: path}"">Refresh</a></p>"
+
+  /// All answers, one after the other: the main one first, and at the end what ends the task.
+  row -> String =>
+    send := self field =:= #open
+      ifTrue: [
+        #(
+          "<button type=""submit"" form=""{ItemForm idOf: self.item}"" class=""first"">Send</button>"
+        )
+      ]
+      ifFalse: [#()]
+    main := self.item merge match: [
+      m :: MergeAsk -> (self mergePane: m) buttons;
+      _ -> ""
+    ]
+    ask := self field =:= #line
+      ifTrue: [#("<label class=""button"" for=""{self fieldId}"">{self otherLabel}</label>")]
+      ifFalse: [#()]
+    held := self.item held
+    failed := held isNil ifTrue: [nil] ifFalse: [held check]
+    check := failed isNil
+      ifTrue: [#()]
+      ifFalse: [#("<a class=""button"" href=""{Html escaped: failed record}"">See all output</a>")]
+    all := send ++ #(main) ++ (ItemForm goingOn: self.item) ++ ask ++ check
+      ++ (ItemForm ending: self.item)
+    "<div class=""answers"">{all join: ""}</div>"
+
+  /// Whether the work is there and is judged. Else a person is asked for something they know.
+  isAboutWork -> Boolean =>
+    self.item kind =:= #push or: [self.item merge notNil or: [self.item isApproval]]
+
+  otherLabel -> String =>
+    self isAboutWork ifTrue: ["Ask for changes …"] ifFalse: ["Something else …"]
+
+  otherHint -> String =>
+    self isAboutWork
+      ifTrue: ["Ask something, or say what to change"]
+      ifFalse: ["Ask something, or answer in your own words"]
+
+  fieldId -> String => "words-{self.item event}"
+
+  form -> String =>
+    inner := self field match: [
+      #no -> self.item kind =:= #limit ifTrue: [self limits] ifFalse: [self tokens];
+      #beside -> self words: "Your words to go with it (optional)" send: "";
+      #open -> [
+        label := self isDuo ifTrue: ["Your answer to GitLab Duo"] ifFalse: ["Your answer"]
+        self usedFor ++ (self words: label send: "")
+      ] value;
+      _ -> self words: self otherHint send: "<button type=""submit"">Send</button>"
+    ]
+    ItemForm
+      wrap: inner
+      for: self.item
+      token: self.context token
+      back: self.back
+      to: (FactoryChoice address: "/inbox" of: (FactoryChoice chosenIn: self.context))
+
+  /// What the definition says of an answer, where it names none.
+  usedFor -> String =>
+    said := self.item facts select: [:fact :: Tuple(String, String) |
+      {name, _} := fact
+      name =:= "An answer gives"
+    ]
+    lines := said collect: [:fact |
+      {name, value} := fact
+      "<p class=""muted"">{Html text: (self.item shownName: name)}: {Html text: value}</p>"
+    ]
+    lines join: ""
+
+  /// The field is one line high until somebody clicks into it. Only then, or if there are words in
+  /// it, one sees its button and the note; the style does that.
+  words: label :: String send: button :: String -> String =>
+    kind := button isEmpty ifTrue: ["say open"] ifFalse: ["say"]
+    "<div class=""{kind}""><textarea id=""{self fieldId}"" name=""words"" rows=""1"" aria-label=""{label}"" placeholder=""{label}"">{Html escaped: self.words}</textarea><div class=""send"">{button}<small>{Html text: self note}</small></div></div>"
+
+  /// Who reads the words, and that they are kept.
+  note -> String =>
+    who := self isDuo
+      ifTrue: [DuoQuestion usedFor]
+      ifFalse: [
+        self.item kind match: [
+          #push -> "Goes to the agents word for word, and nothing is pushed.";
+          #mission -> "Goes with the button that you choose.";
+          _ ->
+            (self.item isHeard or: [self.item merge notNil])
+              ifTrue: ["The foreman reads it first. What has to change goes to an agent word for word."]
+              ifFalse: ["Goes to the agent word for word."]
+        ]
+      ]
+    "{who} The full log keeps it: no passwords or keys."
+
+  limits -> String =>
+    names := #({"tasks", "Task limit"}, {"tokens", "Token limit"})
+    given :: Dictionary := self.item answers first match: [
+      {_, what} -> what;
+      _ -> #{}
+    ]
+    (names collect: [:pair |
+      {key, label} := pair
+      value := given at: key ifAbsent: [nil]
+      value isNil
+        ifTrue: [""]
+        ifFalse: [
+          "<label>{label} <input name=""{key}"" inputmode=""numeric"" value=""{value}""></label>"
+        ]
+    ]
+    ) join: ""
+
+  /// On a live page the browser leaves the form alone as long as it is the same one. What is typed
+  /// in it is kept for this item only, and for a held task only as long as it is held for the same.
+  kept: form :: String -> String =>
+    self.isLive ifFalse: [^form]
+    draft := Html escaped: "answer:{self.item key}:{self.item mark}"
+    // With other fields it is another element, else the browser would leave the old ones.
+    id := "{draft}:{PageCommand markOf: form}"
+    "<div id=""{id}"" data-draft=""{draft}"" phx-hook=""Draft""><div id=""{id}:in"" phx-update=""ignore"">{form}</div></div>"
+
+  // --- What else is known ---
+  below -> String =>
+    state := self.item merge match: [
+      m :: MergeAsk -> (self mergePane: m) state;
+      _ -> ""
+    ]
+    "{state}{self whole}{self facts}{self changes}"
+
+  /// All that was asked at a merge or a push, whose headline is another. That before a push repeats
+  /// the facts and lists every file and message.
+  whole -> String =>
+    text := self.item question
+    text trim isEmpty ifTrue: [^""]
+    self.item merge isNil
+      ifFalse: [^"<details><summary>The question in full</summary>{Markdown box: text}</details>"]
+    self.item kind =:= #push ifFalse: [^""]
+    // This is what gets published, so it is shown as it is.
+    "<details><summary>All details of this push</summary><div class=""text"">{Html text: text}</div></details>"
+
+  /// Whether the box says it elsewhere, or the page does. What the stage said is the plan above.
+  isShown: name :: String -> Boolean =>
+    isPlan := self.item plan > 0 and: [name startsWith: "From "]
+    isOnPage := self.back =:= "issue" and: [name =:= "Needed, but not allowed"]
+    // `hold` has all of them, but for calls that only the running service knows of.
+    isHeld := self.item held notNil and: [name =/= "Not allowed" or: [self.item refused isNotEmpty]]
+    isHeld or: [isPlan or: [isOnPage or: [name =:= "An answer gives"]]]
+
+  /// What was not allowed is a line below the others that opens to the list.
+  facts -> String =>
+    all := self.item facts reject: [:pair :: Tuple(String, String) |
+      {name, _} := pair
+      self isShown: name
+    ]
+    isRefused := [:pair :: Tuple(String, String) |
+      {name, _} := pair
+      name =:= "Not allowed"
+    ]
+    lists := (all select: isRefused) collect: [:pair |
+      {_, value} := pair
+      RefusedList html: (value split: "\n")
+    ]
+    rows := (all reject: isRefused) collect: [:pair |
+      {name, value} := pair
+      shown := (InboxItem isProse: name)
+        ifTrue: [Markdown box: value]
+        ifFalse: ["<div class=""text"">{QuestionBox shown: value as: name}</div>"]
+      body := value size > QuestionBox factSize
+        ifTrue: [
+          "<details><summary>{Html text: (Excerpt of: value to: 160)}</summary>{shown}</details>"
+        ]
+        ifFalse: [shown]
+      "<dt>{Html text: (self.item shownName: name)}</dt><dd>{body}</dd>"
+    ]
+    facts := rows isEmpty ifTrue: [""] ifFalse: ["<dl>{rows join: ""}</dl>"]
+    facts ++ (lists join: "")
+
+  changes -> String =>
+    self.item kind =:= #push
+      ifTrue: [PatchView of: self.item id named: self.item name in: self.context]
+      ifFalse: [""]
