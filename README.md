@@ -1383,6 +1383,8 @@ The verdict `undecided` is gone: each question with `when` is one that the agent
 - **Every agent can say `stuck`,** with what a person has to do. The task then stops and needs you.
 - **The service looks first:** the files that a plan names are there, the work is committed and nothing is left over, the commit that is said
   to have done it already is in the default branch, the issue called the same is open. What is wrong goes back to the agent.
+- **A plan can be read in Willow.** *Details* on the page of the task has a row *Plan* with a link to its text, whether it is approved, and where it
+  is saved. If there are several, the link goes to the one that counts, and that page lists the others.
 - **Then the foreman.** It gets the issue, the plan and the changes from the service, not from the agent, and what the agent says as
   a quote. It says `accept`, `back` or `owner`. If the agent has asked you nothing, the foreman is also told when the definition wants
   you asked at this stage, and says `back` if that holds. With `back` the agent gets the reason and continues. After two of those in a row, or with
@@ -1923,7 +1925,7 @@ push:
 **`resolve`** has the service write into each thread what the agent says about it. It then resolves the thread if the agent says that it did what was asked for, a newer
 commit is pushed, and only bots have written there. Where the definition has a foreman look at the agent's result, the foreman compares that with the changes first. All other threads stay open: those of
 people, unless `resolvePeople` is true as well, those that the agent didn't do anything about, with its reason, and those that it said nothing about. A thread also stays open if anybody at all has written there or changed a comment since the agent got it, and if somebody opens it again after the
-service has resolved it. What the agent says goes out in one quoted line without links, pictures or names that would be called. If a key that the service knows is in it, the text is left out.
+service has resolved it. What the agent says goes out in one quoted line without links, pictures or names that would be called. If a key that the service knows is in it, the text is left out. If the host doesn't resolve a thread after the answer, the service tries it again at the next look. After a restart in between it can't tell such a thread from one that somebody has opened again, and leaves it to you.
 
 **`requestReview`** is about [`from`](docs/definition.md#a-review-that-has-to-come) in the definition, and about a bot in `bots` that has asked for changes. A review by a bot can cost credits. With `allow` Willow asks for it, at most twice for each commit. With `ask`
 the task needs you and says whom to ask. With `off`, the default, the bot has to begin by itself.
@@ -2169,6 +2171,7 @@ push:
       deleteBranch: true    # the default is false: the branch of the task stays
       withoutApproval: true # the default is false: see below
       updateBranch: true    # the default is false: see "If main has moved on"
+      mergeTrain: true      # the default is false: see "Merge trains on GitLab"
 ```
 
 - **Your yes counts for one commit and one target branch.** With another one Willow asks again.
@@ -2185,6 +2188,11 @@ push:
   Without the line, if `ask: true` has you asked before each push, or if somebody else has added a commit, the task needs you: bring the branch up to date on GitHub or GitLab.
   On GitLab that is so in projects that merge by *fast-forward* or with a *semi-linear history*. Use `method: squash` in one with fast-forward merges, or the merge of main
   shows up in the history of main. A push can take approvals on GitHub or GitLab away, and they have to be given again.
+
+- **Merge trains on GitLab.** With `mergeTrain: true` Willow puts the merge request on the train of its target branch if the project has merge trains, and waits until GitLab has merged it from there.
+  If GitLab or a person takes it off the train, Willow asks you, with GitLab's reason, and puts it on again only after a new yes. Without the line you put it on the train yourself. Willow never merges past a train.
+  On a train GitLab decides about two things: the message of the commit, and with *Delete source branch* in the merge request whether the branch is deleted. `deleteBranch` doesn't count there.
+  Once the merge request is on the train, only GitLab's rules hold it back. To stop it then, take it off on GitLab: `willow stop` and `willow cancel` don't do that.
 
 **Without your yes.** With `withoutApproval: true` Willow also merges if nobody has said yes. The definition has to want that too: no stage from the push to the
 merge has an [approval](docs/definition.md#approvals). An approval of the plan doesn't matter here. Leave the line out, and Willow asks before each merge, whatever a definition says.

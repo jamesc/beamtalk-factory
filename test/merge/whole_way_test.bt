@@ -319,3 +319,133 @@ MergeTaskCase subclass: WholeWayTest
     self awaitTurnSaid: "has commented and not approved it" of: id
     project review: "GitLabDuo" is: "approved"
     self askedAt: "approval" of: id
+
+  // --- A project with merge trains ---
+
+  /// The commits that were put on the train.
+  boarded =>
+    self.project log select: [:entry |
+      {_, asked, _, _} := entry
+      asked includesSubstring: "/merge_trains/"
+    ]
+      |> collect: [:entry |
+        {_, _, given, _} := entry
+        given at: "sha"
+      ]
+
+  withTrains: merge =>
+    self.project setUp: #{"merge_method" => "ff", "merge_trains_enabled" => true}
+    self.allowed merge: #{
+      #token => self class person,
+      #bots => #("GitLabDuo"),
+      #requestReview => #allow,
+      #merge => (MergePermission new: merge)
+    }
+
+  /// A task whose merge request a person has just agreed to, in a project that merges only by
+  /// fast-forward and only on a train. Main has moved on, which the train sees to.
+  agreed =>
+    project := self.project
+    id := self.fx start: "Do it"
+    self awaitSaid: "checks have no result yet" of: id
+    self others: "b.txt" text: "theirs" on: "main"
+    project pipelineOf: "head" is: "success"
+    self duo: "review_started"
+    project review: "GitLabDuo" is: "approved"
+    self answer: "yes" to: (self askedAt: "approval" of: id) of: id
+    id
+
+  testATrainThatTakesItOffAndThenMergesIt =>
+    project := self.project
+    self.allowed := self withTrains: #{#mergeTrain => true, #updateBranch => true}
+    self.fx := self start
+    id := self agreed
+    head := project head
+    self awaitSaid: "it is on the merge train of main" of: id
+    self assert: self boarded equals: #(head)
+    self deny: (self.fx statusOf: id) needsYou
+    project trainDrops: "the pipeline did not succeed"
+    // The yes was given before that.
+    again := self askedAt: "merge" of: id
+    self assert: (again reason includesSubstring: "it was taken off the merge train without being merged. GitLab says: ""the pipeline did not succeed"""
+    )
+    self assert: self boarded equals: #(head)
+    self answer: "yes" to: again of: id
+    self.fx until: [self boarded =:= #(head, head)]
+    self awaitSaid: "it is on the merge train of main" of: id
+    project trainArrives
+    self awaitSaid: "Waiting for the pipeline of main" of: id
+    project pipelineOf: "main" is: "success"
+    self.fx awaitClosed: id
+    self assert: (self shipped: id) equals: #("merged")
+    // Nothing went past the train, and Willow has not pushed.
+    self assert: self sent equals: #()
+    self assert: project head equals: head
+
+  /// A single look that doesn't find it could be too early for GitLab's note.
+  testATrainThatLosesItSilently =>
+    project := self.project
+    self.allowed := self withTrains: #{#mergeTrain => true}
+    self.fx := self start
+    id := self agreed
+    head := project head
+    self awaitSaid: "it is on the merge train of main" of: id
+    project trainForgets
+    self awaitSaid: "doesn't show it on the merge train just now" of: id
+    self deny: (self.fx statusOf: id) needsYou
+    again := self askedAt: "merge" of: id
+    self assert: (again reason includesSubstring: "and GitLab doesn't say why")
+    self assert: self boarded equals: #(head)
+
+  /// Without trains the order would be a plain merge, and the yes was used up with the train.
+  testTrainsThatAreSwitchedOffAfterARemoval =>
+    project := self.project
+    self.allowed := self withTrains: #{#mergeTrain => true}
+    self.fx := self start
+    id := self agreed
+    self awaitSaid: "it is on the merge train of main" of: id
+    project setUp: #{"merge_method" => "merge", "merge_trains_enabled" => false}
+    project trainDrops: "merge trains are disabled"
+    again := self askedAt: "merge" of: id
+    self assert: (again reason includesSubstring: "it was taken off the merge train")
+    self assert: self sent equals: #()
+
+  /// GitLab takes it off then. The question says first whose commit that is.
+  testAPushWhileItIsOnTheTrainIsAskedAbout =>
+    project := self.project
+    self.allowed := self withTrains: #{#mergeTrain => true}
+    self.fx := self start
+    id := self agreed
+    self awaitSaid: "it is on the merge train of main" of: id
+    head := project head
+    self others: "c.txt" text: "theirs" on: (project mr at: "source_branch")
+    self.fx until: [project head =/= head]
+    project pipelineOf: "head" is: "success"
+    project review: "GitLabDuo" is: "approved"
+    again := self askedAt: "merge" of: id
+    self assert: (again reason includesSubstring: "was not pushed by this task")
+    self assert: (again reason includesSubstring: "it was taken off the merge train")
+    self assert: (again prompt includesSubstring: project head)
+    self assert: self boarded equals: #(head)
+
+  /// It stays on the train, so nobody can say that it won't be merged.
+  testATaskThatIsCancelledOnTheTrainSaysToLookThere =>
+    self.allowed := self withTrains: #{#mergeTrain => true}
+    self.fx := self start
+    id := self agreed
+    self awaitSaid: "it is on the merge train of main" of: id
+    self.fx dispatcher cancel: id
+    self.fx awaitClosed: id
+    #(event) := self events: #TaskCancelled of: id
+    self assert: ((event data at: "reason") includesSubstring: "It isn't known whether")
+    self assert: self boarded size equals: 1
+
+  testWithoutTheSettingAPersonPutsItOnTheTrain =>
+    project := self.project
+    self.allowed := self withTrains: #{}
+    self.fx := self start
+    id := self agreed
+    self
+      awaitTurnSaid: "Add the merge request to the train on GitLab, or set `mergeTrain: true`"
+      of: id
+    self assert: {self boarded, self sent} equals: {#(), #()}
