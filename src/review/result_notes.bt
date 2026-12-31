@@ -1,0 +1,259 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ResultNotes — finds in the records of a task how good the results of its stages were: which
+/// answers were sent back for their form, what the foreman's look changed, and which good result
+/// turned out wrong. `found` has them.
+///
+/// **The form** of an answer is in the record of its turn since the build that counts it. For an
+/// older record nothing is counted, and `isUnrecorded` says so. The foreman's own answers were
+/// always recorded.
+///
+/// **A good result turned out wrong** only if something was changed for what was found later: a
+/// stage that gives commits was done again with some, a new commit was pushed, or a new task was
+/// started. So a job that passes the next time doesn't count, and neither does a red main branch
+/// that a person says is not theirs. A conflict with the target branch isn't a mistake in the work.
+///
+/// ## Examples
+/// ```beamtalk
+/// ResultNotes new found    // => #()
+/// ```
+typed Value subclass: ResultNotes
+  field: blueprint :: Object = nil
+  field: notes :: List(ResultNote) = #()
+  /// Whether an answer had a form that nobody recorded.
+  field: isUnrecorded :: Boolean = false
+  /// What the foreman found last, until it is settled.
+  field: objection :: CheckedResult | Nil = nil
+  field: objectionIn :: String = ""
+  /// Whether the last question was who is right, the foreman or the agent.
+  field: isResultAsked :: Boolean = false
+  /// The good result that nothing has followed yet, and what was found after it.
+  field: good :: ResultNote | Nil = nil
+  field: finding :: ResultNote | Nil = nil
+  field: isMerged :: Boolean = false
+
+  /// All, with the good result that still holds.
+  found -> List(ResultNote) =>
+    good := self.good
+    good isNil ifTrue: [self.notes] ifFalse: [self.notes add: good]
+
+  applying: event :: JournalEvent -> ResultNotes =>
+    d := event data
+    event kind match: [
+      #TaskCreated -> self withBlueprint: (d at: "blueprint" ifAbsent: [nil]);
+      #StageEntered -> self withObjection: nil |> withIsResultAsked: false;
+      #RunTurnCompleted -> self turned: event;
+      #ResultChecked -> self checked: event;
+      #GateOpened -> self asked: event;
+      #GateAnswered -> self answered: event;
+      #WentBack -> self foundByPerson: event why: (self textAt: "reason" in: d);
+      #StageCompleted -> self completed: event;
+      #PullRequestAwaited -> (self isOfMain: d) ifTrue: [self withIsMerged: true] ifFalse: [self];
+      #PullRequestChecked -> self pulled: (PullVerdict from: event) in: event;
+      #TaskStarted -> self.finding isNil ifTrue: [self] ifFalse: [self followed];
+      _ -> self
+    ]
+
+  // --- The form of an answer ---
+  turned: event :: JournalEvent -> ResultNotes =>
+    d := event data
+    stage := self textAt: "stage" in: d
+    purpose := self textAt: "purpose" in: d
+    here := purpose =:= "stage" ifTrue: [self workedOn: stage in: event] ifFalse: [self]
+    event formFault match: [
+      "" -> here noting: #answer at: stage in: event why: "";
+      why :: String ->
+        here noting: #answer at: stage in: event why: ""
+          |> noting: #unusable at: stage in: event why: why;
+      _ ->
+        (purpose =:= "stage" and: [(self givesOf: stage) notNil])
+          ifTrue: [here withIsUnrecorded: true]
+          ifFalse: [here]
+    ]
+
+  /// The agent goes on with what the foreman found, or a person who sided with it.
+  workedOn: stage :: String in: event :: JournalEvent -> ResultNotes =>
+    (self.objection notNil and: [stage =:= self.objectionIn]) ifFalse: [^self]
+    self noting: #sentBack at: stage in: event why: "" |> withObjection: nil
+
+  // --- The foreman's look ---
+  checked: event :: JournalEvent -> ResultNotes =>
+    result := CheckedResult from: event
+    (result by =:= #foreman and: [result decision =/= #notRun]) ifFalse: [^self]
+    stage := self textAt: "stage" in: event data
+    own := ResultNote new: #{
+      #kind => #answer,
+      #stage => stage,
+      #worker => result worker,
+      #record => event eventId
+    }
+    result decision =:= #unusable ifTrue: [
+      bad := own withKind: #unusable |> withWhy: result reason
+      ^self withNotes: self.notes ++ #(own, bad)
+    ]
+    looked := self withNotes: (self.notes add: own)
+      |> noting: #look at: stage in: event why: ""
+      |> noting: #doubted times: result doubted size at: stage in: event
+      |> noting: #missed times: result missed size at: stage in: event
+    looked withObjection: (result decision =:= #accept ifTrue: [nil] ifFalse: [result])
+      |> withObjectionIn: stage
+      |> withIsResultAsked: false
+
+  asked: event :: JournalEvent -> ResultNotes =>
+    here := self withIsResultAsked: event isAboutResult
+    pull := PullVerdict inGate: event
+    pull isNil ifTrue: [here] ifFalse: [here pulled: pull in: event]
+
+  answered: event :: JournalEvent -> ResultNotes =>
+    d := event data
+    event isStillOpen ifTrue: [^self]
+    (d at: "merged" ifAbsent: [false]) =:= true ifTrue: [^self withIsMerged: true]
+    // The main branch is green again by itself.
+    (self isOfMain: d) ifTrue: [^self withFinding: nil]
+    text := self textAt: "answer" in: d
+    self.isResultAsked ifTrue: [^self settled: text in: event]
+    isYes := (PersonWord isYes: text) or: [text =:= Approvals yes]
+    isYes ifTrue: [self] ifFalse: [self foundByPerson: event why: text]
+
+  /// A person has said who is right, or something else, which sides with nobody.
+  settled: text :: String in: event :: JournalEvent -> ResultNotes =>
+    here := self withIsResultAsked: false
+    objection := self.objection ifNil: [^here]
+    stage := self.objectionIn
+    isReview := (self givesOf: stage) =:= "findings"
+    said := text trim lowercase
+    said =:= ResultReview asForeman lowercase ifTrue: [
+      // Then the worker goes on, which counts once it does.
+      isReview ifFalse: [^here]
+      ^here noting: #struck times: objection doubted size at: stage in: event
+        |> noting: #added times: objection missed size at: stage in: event
+        |> withObjection: nil
+    ]
+    isAgainst := objection decision =:= #back
+      and: [said =:= (ResultReview asWorker: isReview) lowercase]
+    settled := here withObjection: nil
+    isAgainst
+      ifTrue: [settled noting: #against at: stage in: event why: objection reason]
+      ifFalse: [settled]
+
+  // --- A good result that turned out wrong ---
+  completed: event :: JournalEvent -> ResultNotes =>
+    stage := self textAt: "stage" in: event data
+    outputs := (event data at: "outputs" ifAbsent: [nil]) match: [
+      all :: Dictionary -> all;
+      _ -> #{}
+    ]
+    verdict := self textAt: "verdict" in: outputs
+    here := (self textAt: "merge" in: outputs) =:= "merged"
+      ifTrue: [self withIsMerged: true]
+      ifFalse: [self]
+    (self givesOf: stage) match: [
+      "findings" -> here reviewed: stage saying: verdict in: event;
+      "commits" ->
+        verdict =:= ResultForm nothing ifTrue: [here withFinding: nil] ifFalse: [here followed];
+      _ ->
+        (here finding notNil and: [self isNewPush: outputs]) ifTrue: [here followed] ifFalse: [here]
+    ]
+
+  /// Of two stages in a row that look at the same work only the last one counts.
+  reviewed: stage :: String saying: verdict :: String in: event :: JournalEvent -> ResultNotes =>
+    here := self withFinding: nil
+    (self isGood: verdict of: stage) ifFalse: [^here withGood: nil]
+    here withGood: (self note: #good at: stage in: event)
+
+  /// Something was changed after the good result, if there is one: for what was found, if anything
+  /// was.
+  followed -> ResultNotes =>
+    good := self.good ifNil: [^self withFinding: nil]
+    finding := self.finding
+    more := finding isNil ifTrue: [#(good)] ifFalse: [#(good, finding)]
+    self withNotes: self.notes ++ more |> withGood: nil |> withFinding: nil
+
+  /// Whether a stage that pushes had commits which the pull request didn't have.
+  isNewPush: outputs :: Dictionary -> Boolean =>
+    commit := self textAt: "commit" in: outputs
+    onto := outputs at: "onto" ifAbsent: [nil]
+    commit isNotEmpty and: [onto notNil and: [onto =/= commit]]
+
+  pulled: verdict :: PullVerdict in: event :: JournalEvent -> ResultNotes =>
+    here := verdict result =:= #merged ifTrue: [self withIsMerged: true] ifFalse: [self]
+    (#(#green, #merged) includes: verdict result) ifTrue: [^here withFinding: nil]
+    verdict isRed ifFalse: [^here]
+    verdict isMain ifTrue: [^here finding: #byMain in: event why: verdict why]
+    isSaid := verdict threads isNotEmpty or: [verdict reviews isNotEmpty]
+    isSaid ifTrue: [^here finding: #byReview in: event why: verdict why]
+    verdict failed isEmpty
+      ifTrue: [here]
+      ifFalse: [here finding: #byPipeline in: event why: verdict why]
+
+  /// What a person says after something else has found it is no finding of theirs.
+  foundByPerson: event :: JournalEvent why: why :: String -> ResultNotes =>
+    (self.isMerged or: [self.finding notNil])
+      ifTrue: [self]
+      ifFalse: [self finding: #byPerson in: event why: why]
+
+  finding: kind :: ResultNoteKind in: event :: JournalEvent why: why :: String -> ResultNotes =>
+    self.good match: [
+      good :: ResultNote ->
+        self withFinding: (good withKind: kind |> withRecord: event eventId |> withWhy: why);
+      _ -> self
+    ]
+
+  // --- Records and the blueprint ---
+  noting: kind :: ResultNoteKind
+      at: stage :: String
+      in: event :: JournalEvent
+      why: why :: String -> ResultNotes =>
+    self withNotes: (self.notes add: ((self note: kind at: stage in: event) withWhy: why))
+
+  noting: kind :: ResultNoteKind
+      times: count :: Integer
+      at: stage :: String
+      in: event :: JournalEvent -> ResultNotes =>
+    count =:= 0 ifTrue: [^self]
+    self withNotes: (self.notes add: ((self note: kind at: stage in: event) withCount: count))
+
+  note: kind :: ResultNoteKind at: stage :: String in: event :: JournalEvent -> ResultNote =>
+    ResultNote new: #{
+      #kind => kind,
+      #stage => stage,
+      #worker => (self textAt: "worker" in: (self stageNamed: stage)),
+      #record => event eventId
+    }
+
+  stageNamed: name :: String -> Dictionary =>
+    (AskedGate stage: name in: self.blueprint) ifNil: [#{}]
+
+  resultOf: stage :: String -> Dictionary =>
+    ((self stageNamed: stage) at: "result" ifAbsent: [nil]) match: [
+      r :: Dictionary -> r;
+      _ -> #{}
+    ]
+
+  /// What the stage gives, or nil if its agent ends with any text.
+  givesOf: stage :: String -> String | Nil =>
+    ((self resultOf: stage) at: "gives" ifAbsent: [nil]) match: [
+      s :: String -> s;
+      _ -> nil
+    ]
+
+  /// Whether the result `name` says that there is nothing to fix. A blueprint has the mark only
+  /// where the name doesn't tell it; see `BlueprintCodec`.
+  isGood: name :: String of: stage :: String -> Boolean =>
+    all := AskedGate maps: ((self resultOf: stage) at: "verdicts" ifAbsent: [nil])
+    said := all detect: [:v :: Dictionary | (v at: "name" ifAbsent: [nil]) =:= name] ifNone: [nil]
+    said match: [
+      v :: Dictionary ->
+        (v at: "returnsFindings" ifAbsent: [name =:= ResultWays mending]) =:= false;
+      _ -> false
+    ]
+
+  isOfMain: d :: Dictionary -> Boolean =>
+    (d at: "main" ifAbsent: [false]) =:= true
+
+  textAt: key :: String in: d :: Dictionary -> String =>
+    (d at: key ifAbsent: [nil]) match: [
+      s :: String -> s;
+      _ -> ""
+    ]
