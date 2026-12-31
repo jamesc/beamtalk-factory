@@ -3581,10 +3581,19 @@ typed Server subclass: Task
   /// What a yes to `x` merges, or nil if the service doesn't merge right after it. Then the stage
   /// that merges asks by itself.
   mergeAfter: x :: OpenGate -> MergeQuestion | Nil =>
+    self blueprintWalk match: [
+      walk :: BlueprintWalk -> self mergeAfter: x seen: walk pull;
+      _ -> nil
+    ]
+
+  mergeAfter: x :: OpenGate seen: wait :: PullWait -> MergeQuestion | Nil =>
     walk := self blueprintWalk ifNil: [^nil]
     next := (walk stageAfter: x) ifNil: [^nil]
     (MergeStep isOwn: next worker in: self definitionNow) ifFalse: [^nil]
-    asked := walk pull toMerge ifNil: [^nil]
+    seen := wait toMerge ifNil: [^nil]
+    // The question is about the commit that was asked about last, also if none was seen since.
+    commit := x commits at: seen url ifAbsent: [seen commit]
+    asked := seen withCommit: commit |> withIsForeign: (walk isForeign: commit at: seen url)
     gate := (walk gateOf: x) ifNil: [^nil]
     (MergeQuestion fits: gate) ifFalse: [^nil]
     pull := walk pull pulls last
@@ -3665,6 +3674,7 @@ typed Server subclass: Task
             #approved => walk mergeYes,
             #people => people,
             #trust => (walk mergeTrust: p),
+            #yeses => (walk yesesFor: p),
             #sight => self mergeSight,
             #settleMs => self.settings pullSettleMs,
             #onlyLooks => onlyLooks
@@ -4564,6 +4574,7 @@ typed Server subclass: Task
   /// If Willow merges after the answer, what is said meanwhile is news too.
   watch: watch :: MergeWatch asks: x :: AwaitGate -> Nil =>
     asked := self mergeAsked
+    watch about: x commits
     (self isAskedToMerge or: [x shows isNotEmpty]) ifFalse: [^nil]
     asked isNil ifFalse: [
       watch asking: (MergeMatters knownAt: asked in: self pullStands) own: self isAskedToMerge
@@ -4706,9 +4717,23 @@ typed Server subclass: Task
   /// What a yes to the open question merges now that the pull request is as `found` says.
   mergeAnew: found :: PullVerdict -> MergeQuestion | Nil =>
     self.walk match: [
-      walk :: BlueprintWalk ->
-        walk merge isNil ifTrue: [nil] ifFalse: [(walk pull noted: found) toMerge];
+      walk :: BlueprintWalk -> [
+        after := walk pull noted: found
+        walk merge isNil ifFalse: [^after toMerge]
+        // While it was red a yes could merge nothing. Now that it is green the merge comes back.
+        (walk askedAnew: "" about: walk commitsAsked) match: [
+          x :: OpenGate -> self mergeAfter: x seen: after;
+          _ -> nil
+        ]
+      ] value;
       _ -> nil
+    ]
+
+  /// `event`, which asks the open question anew, with the commits that it is about.
+  aboutSame: event :: JournalEvent -> JournalEvent =>
+    self.walk match: [
+      walk :: BlueprintWalk -> event aboutCommits: walk commitsAsked;
+      _ -> event
     ]
 
   /// Whether the service itself asks if it may merge. Then only the merge by a person is news.
@@ -4746,7 +4771,14 @@ typed Server subclass: Task
         )
       ] value;
       Result ok: {#changed, found :: PullVerdict} ->
-        self write: ((found askedAnew: open) merging: (self mergeAnew: found));
+        self write: (self aboutSame: ((found askedAnew: open) merging: (self mergeAnew: found)));
+      Result ok: {#moved, stands} -> self blueprintWalk match: [
+        walk :: BlueprintWalk -> (walk askedAfterPush: stands) match: [
+          event :: JournalEvent -> self write: event;
+          _ -> (self after: self.settings mergeCheckMs) lookForMerge
+        ];
+        _ -> nil
+      ];
       // Only a green one answers the question.
       Result ok: found :: PullVerdict ->
         found result =:= #green
@@ -4761,13 +4793,14 @@ typed Server subclass: Task
       Result ok: {#expired, _} -> (self after: self.settings mergeCheckMs) lookForMerge;
       Result ok: {what, urls} -> [
         self.pullStands := #()
-        self write: ((JournalEvent
+        self write: (self aboutSame: ((JournalEvent
           gateOpened: open stage
           gate: open name
           prompt: open prompt
           closed: what =:= #closed
           urls: urls
         ) merging: nil
+        )
         )
       ] value;
       Result error: e -> [

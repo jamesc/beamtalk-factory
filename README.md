@@ -474,9 +474,9 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   records of format 9. What the issues of a task are about is in records of format 15. That a check failed again without a
   new commit is in records of format 26, and so can be the first failure after you tried again. A failed entry check is in a record of format 27. That
   [Willow asked whether to merge](#let-willow-merge), and what came of it, is in records of format 28, and that it merged
-  [without your yes](#let-willow-merge) in records of format 31. An older build doesn't start with one of those in the journal directory, and says
+  [without your yes](#let-willow-merge) in records of format 31. That several people are asked anew about [another commit](docs/definition.md#approvals) after one of them has said yes is in a record of format 51. An older build doesn't start with one of those in the journal directory, and says
   which task it is. So before you go back, finish or cancel each such task, stop the service, and move its file out of
-  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|[12][0-9]|3[0-4])' *.jsonl` there lists them.
+  the journal directory; the newer build can read it again later. `grep -lE '"v":([6-9]|[1-4][0-9]|5[01])' *.jsonl` there lists them.
 - **Damaged full logs.** Lines that can't be read are moved to
   `<task>.jsonl.corrupt`. If that is more than a last line that was cut off, they
   may have said that work was done, so the task stops and needs you: look at the file, then

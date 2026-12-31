@@ -1,0 +1,149 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// An approval counts for the commit that it was given for.
+PushAtApprovalCase subclass: ApprovedCommitTest
+
+  /// The question of `count` people, whose yes leads to `ship`.
+  waiting: count =>
+    data := self ask: #(self verdict: "ready" to: "ship") with: #{"approvals" => count}
+    self opened: (self atAsk: data verdict: "ready")
+
+  testTheQuestionSaysForWhichCommitItIs =>
+    walk := self waiting: 2
+    self assert: walk commitsAsked equals: #{PushAtApprovalCase url => "c1"}
+    self assert: walk next commits equals: #{PushAtApprovalCase url => "c1"}
+    self assert: walk next shows size equals: 1
+    self assert: (walk openedGate prompt includesSubstring: "With a yes, you approve commit c1 of")
+
+  testAnotherCommitTakesTheYesesAway =>
+    once := self say: "yes" by: "ann" to: (self waiting: 2)
+    self assert: (once agreed collect: [:a | a who]) equals: #("ann")
+    self assert: (once askedAfterPush: #(self stand: "c1")) equals: nil
+    asked := once askedAfterPush: #(self stand: "c2")
+    // An older build would count the yes of ann for the new commit.
+    self assert: asked version equals: 51
+    anew := once applying: asked
+    self assert: anew agreed equals: #()
+    self assert: (anew openedGate prompt includesSubstring: "you approve commit c2 of")
+    self assert: (anew openedGate prompt includesSubstring: "Nobody has yet.")
+    self assert: (anew openedGate reason
+      includesSubstring: "has another commit now, c2. The yes of ann was for c1"
+    )
+    // One more is not enough now, and two are.
+    bob := self say: "yes" by: "bob" to: anew
+    self assert: (bob next isKindOf: AwaitGate)
+    self assert: (self say: "yes" by: "ann" to: bob) next to equals: "ship"
+
+  /// Without a yes there is nothing that an older build could count.
+  testWithoutAYesAnOlderBuildCanReadIt =>
+    asked := (self waiting: 2) askedAfterPush: #(self stand: "c2")
+    self assert: asked version equals: 1
+
+  /// The same commit asked about once more, as after a pull request was closed for a while.
+  testTheSameCommitKeepsThem =>
+    once := self say: "yes" by: "ann" to: (self waiting: 2)
+    again := JournalEvent
+      gateOpened: "ask"
+      gate: "approval"
+      prompt: "May it?"
+      closed: false
+      urls: PushAtApprovalCase url
+    kept := once applying: (again aboutCommits: once commitsAsked)
+    self assert: kept agreed size equals: 1
+
+  /// As in a task that is open when the service is updated.
+  testAQuestionOfAnEarlierBuildIsAskedAnew =>
+    data := self ask: #(self verdict: "ready" to: "ship") with: #{"approvals" => 2}
+    walk := self atAsk: data verdict: "ready"
+    event := walk next event
+    earlier := event withData: (event data removeKey: "commits")
+    old := self say: "yes" by: "ann" to: (walk applying: earlier)
+    asks := old next
+    self assert: (asks isKindOf: OpenGate)
+    self assert: (asks reason includesSubstring: "A yes from before doesn't count")
+    self assert: asks event version equals: 51
+    anew := old applying: asks event
+    self assert: anew agreed equals: #()
+    self assert: (anew next isKindOf: AwaitGate)
+    // One person answers once, so there is nothing to mix up.
+    one := self ask: #(self verdict: "ready" to: "ship") with: #{"approvals" => 1}
+    self assert: (((self atAsk: one verdict: "ready") applying: earlier) next isKindOf: AwaitGate)
+
+  // --- What a merge later goes by ---
+  yeses: walk =>
+    #(pull) := walk pull pulls
+    walk yesesFor: pull
+
+  approved =>
+    self say: "yes" by: "bob" to: (self say: "yes" by: "ann" to: (self waiting: 2))
+
+  atShip: walk =>
+    self after: walk events: #(self go: "ask" to: "ship", self enter: "ship")
+
+  testTheYesOfSeveralIsKeptWithItsCommit =>
+    self assert: (self yeses: (self atShip: self approved)) equals: #({"ask", 2, "c1"})
+    one := self atShip: (self say: "yes" by: "ann" to: (self waiting: 1))
+    self assert: (self yeses: one) equals: #()
+
+  /// Willow has only brought the target branch in, which asks nobody again.
+  testAnUpdateByWillowKeepsIt =>
+    update := [:head |
+      JournalEvent
+        kind: #PullRequestUpdated
+        data: #{
+          "stage" => "ship",
+          "pullRequest" => PushAtApprovalCase url,
+          "base" => "main",
+          "merged" => "m",
+          "commit" => "c2",
+          "head" => head,
+          "run" => ""
+        }
+    ]
+    at := self atShip: self approved
+    self assert: (self yeses: (at applying: (update value: "c1"))) equals: #({"ask", 2, "c2"})
+    // What somebody else has pushed before that is something else.
+    self assert: (self yeses: (at applying: (update value: "x1"))) equals: #({"ask", 2, "c1"})
+
+  /// Whoever is asked around the stage that merges is asked after it, so a yes from there was about
+  /// an earlier round. To go back there would lead nowhere.
+  testAYesAroundTheMergeDoesNotHoldIt =>
+    inner := GraphFixture
+      scope: "foreman"
+      start: "open"
+      stages: #(
+        GraphFixture leaf: "open" worker: "pusher" to: "ship",
+        GraphFixture leaf: "ship" worker: "merger" to: "end"
+      )
+    data := GraphFixture
+      scope: "foreman"
+      start: "round"
+      stages: #(
+        GraphFixture
+          nested: "round"
+          scope: inner
+          to: #(#("round", "Once more."), #("end", "It is over."))
+          with: #{"gates" => #(GraphFixture gate: "ok" when: nil |> merge: #{"approvals" => 2})}
+      )
+    walk := self
+      after: (self walk: data)
+      events: #(
+        self go: "start" to: "round",
+        self enter: "round",
+        self go: "start" to: "open",
+        self enter: "open",
+        self pushed: "c2",
+        self go: "open" to: "ship",
+        self enter: "ship"
+      )
+    yes := GateAnswer gate: "ok" answer: "yes" who: "ann" through: "a test"
+    earlier := walk withTold: #({"round", 1, yes})
+      |> withYesFor: #{"round" => {2, #{PushAtApprovalCase url => "c1"}}}
+    self assert: earlier stageName equals: "ship"
+    self assert: (self yeses: earlier) equals: #()
+
+  /// Nobody knows for which commit that was.
+  testAYesOfAnEarlierBuildHasNoCommit =>
+    at := self atShip: self approved
+    self assert: (self yeses: (at withYesFor: #{})) equals: #({"ask", 2, ""})

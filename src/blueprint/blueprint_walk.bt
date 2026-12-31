@@ -87,6 +87,14 @@ type WalkPlace =
 /// stage that the check names, past gates and without a question. If it names none, the scope's
 /// worker chooses. Until the next push every prompt has what was wrong.
 ///
+/// **Which commit an approval is for.** Once something is pushed, the question of an approval has
+/// the commit of each pull request, and a yes counts for those alone. If the branch gets another
+/// commit while the question is open, everybody is asked anew. What several people have said yes to
+/// is kept in `yesFor`, as one person's yes to a merge later doesn't stand for theirs.
+///
+/// **After a no.** If an answer at a gate that decides something is no yes, no way is taken that
+/// leads on to the merge; see `AnswerWays`. If there is no other, a person has to look.
+///
 /// **What an answer about a merge means.** An answer in words to the question about a merge, other
 /// than a plain yes or no, is read by the scope's worker before it counts (`HeardAnswer`). If it
 /// wants a change, it goes on as with any answer. If it asks something, the same question opens
@@ -201,6 +209,11 @@ typed Value subclass: BlueprintWalk
   field: approving :: String | Nil = nil
   /// Those who have said yes there so far, if it takes several.
   field: agreed :: List(GateAnswer) = #()
+  /// The commits that the open approval is about, by the address of the pull request. Empty if
+  /// nothing was pushed, or if an earlier build has asked.
+  field: askedCommits :: Dictionary(String, String) = #{}
+  /// By stage, how many people have said yes there last, and to which commits.
+  field: yesFor :: Dictionary(String, Tuple(Integer, Dictionary(String, String))) = #{}
   /// The files of the plan that a person has approved last. A push doesn't ask about them again.
   field: planned :: List(String) = #()
   field: refused :: Integer = 0
@@ -318,6 +331,17 @@ typed Value subclass: BlueprintWalk
 
   class maxFailedChecks -> Integer => CheckTries most
 
+  // --- After an answer that is no yes ---
+
+  /// The key of a choice that says that the answer agrees with no way.
+  class unfit -> String => "unfit"
+
+  /// Whether an event of this kind is the first of a way that has checks. An earlier build began
+  /// them also after an answer that nobody had read. What it has begun goes on, or the task would
+  /// no longer fit its journal.
+  class opensWay: kind :: Symbol -> Boolean =>
+    #(#CheckStarted, #PullRequestAwaited, #PullRequestChecked) includes: kind
+
   isBlueprint -> Boolean => true
 
   /// Every worker that the blueprint names, each once, in its order.
@@ -342,6 +366,10 @@ typed Value subclass: BlueprintWalk
     ]
 
   folding: event :: JournalEvent -> BlueprintWalk =>
+    (self isUndecided and: [BlueprintWalk opensWay: event kind]) ifTrue: [
+      begun := self wayBegun
+      begun place =:= #done ifFalse: [^begun folding: event]
+    ]
     d := event data
     event kind match: [
       #StageEntered -> [
@@ -383,11 +411,12 @@ typed Value subclass: BlueprintWalk
                 |> withTests: (self tests pushed: "{d at: "commit"}" to: "{d at: "pullRequest"}")
             ]
             ifFalse: [self]
-          here withPull: (self pull
-            updated: (d at: "pullRequest")
-            to: (d at: "commit")
-            at: event timestamp
-          )
+          (here yesMovesFrom: "{d at: "head" ifAbsent: [""]}" to: "{d at: "commit"}")
+            withPull: (self pull
+              updated: (d at: "pullRequest")
+              to: (d at: "commit")
+              at: event timestamp
+            )
             |> withHasOthers: (self hasOthers or: [isOwn not])
         ]
         ifFalse: [self foreign];
@@ -516,22 +545,173 @@ typed Value subclass: BlueprintWalk
     self skipped anySatisfy: [:s :: SkippedStage | s needed isNotEmpty]
 
   opened: event :: JournalEvent -> BlueprintWalk =>
-    merge := MergeQuestion from: event
+    merge := (MergeQuestion from: event) match: [
+      q :: MergeQuestion -> q withIsForeign: (self isForeign: q commit at: q url);
+      _ -> nil
+    ]
+    commits := MergeQuestion commitsIn: event
+    isMoved := commits =/= self commitsAsked
     // A yes to another commit is none to this one.
     // After news about it, those who have said yes already are asked as well.
-    isSame := merge isNil or: [
-      (merge isSameAs: self merge)
-        and: [(event data at: "news" ifAbsent: [false]) =/= true and: [merge known isNil]]
+    isSame := isMoved not and: [
+      merge isNil or: [
+        (merge isSameAs: self merge)
+          and: [(event data at: "news" ifAbsent: [false]) =/= true and: [merge known isNil]]
+      ]
     ]
     // The question of the service's own can be asked anew while it is open.
     isAnew := merge notNil and: [self isAskingToMerge]
     here := self withMerge: merge
+      |> withAskedCommits: commits
+      |> withPull: ((isMoved and: [self.place =:= #gate])
+        ifTrue: [self pull asksAnew]
+        ifFalse: [self pull]
+      )
       |> withMergeYes: nil
       |> withAgreed: (isSame ifTrue: [self agreed] ifFalse: [#()])
     (MergeQuestion isOwn: event) ifFalse: [^here openedOther: event]
     (isAnew or: [#(#working, #hearing) includes: here place])
       ifTrue: [here withPlace: #asking |> withHeard: nil |> withChoice: nil]
       ifFalse: [self foreign]
+
+  /// Whether the task has not pushed `commit`.
+  isForeign: commit :: String at: url :: String -> Boolean =>
+    own := (self commitOf: url) ifNil: [""]
+    own isNotEmpty and: [own =/= commit]
+
+  /// The commits of the open approval. In a walk of an earlier build only the merge has one.
+  commitsAsked -> Dictionary(String, String) =>
+    commits := self askedCommits
+    self merge match: [
+      m :: MergeQuestion -> commits isEmpty ifTrue: [#{m url => m commit}] ifFalse: [commits];
+      _ -> commits
+    ]
+
+  /// The commits that the question `x` is about, or none if it is no approval of what is pushed.
+  commitsFor: x :: OpenGate -> Dictionary(String, String) =>
+    (x own notNil or: [x aboutResult or: [x aboutFindings or: [x aboutItem]]]) ifTrue: [^#{}]
+    g := self gates detect: [:each :: GateSpec | each name =:= x gate] ifNone: [^#{}]
+    (g approvals isNil or: [g yesIs notNil or: [self pull isMerged]]) ifTrue: [^#{}]
+    asked := self commitsAsked
+    (#(#gate, #hearing) includes: self.place)
+      ifTrue: [self pull commits merge: asked]
+      ifFalse: [self pull commits]
+
+  /// `x` with these, and whether a yes that is there already was for others.
+  about: x :: OpenGate -> OpenGate =>
+    commits := self commitsFor: x
+    commits isEmpty ifTrue: [^x]
+    isMoved := self agreed isNotEmpty and: [commits =/= self commitsAsked]
+    x withCommits: commits |> withDropsYes: isMoved
+
+  /// Whether an earlier build has asked several people without saying for which commit. Nobody
+  /// knows then what a yes was for, so all are asked anew.
+  asksWithoutCommit -> Boolean =>
+    (self.place =:= #gate and: [self commitsAsked isEmpty]) ifFalse: [^false]
+    g := self gates detect: [:each :: GateSpec | each name =:= self.gate] ifNone: [^false]
+    question := OpenGate new: #{#stage => self stageName, #gate => g name, #prompt => ""}
+    (g approvals ifNil: [1]) > 1 and: [(self commitsFor: question) isNotEmpty]
+
+  /// The open approval for whoever is asked anew, since it is about other commits now.
+  askedAnew: why :: String about: commits :: Dictionary(String, String) -> Decision | Nil =>
+    g := self gates detect: [:each :: GateSpec | each name =:= self.gate] ifNone: [^nil]
+    OpenGate new: #{
+      #stage => self stageName,
+      #gate => g name,
+      #prompt => (self withAgreed: #() |> promptOf: g),
+      #reason => why,
+      #verdict => self approving,
+      #commits => commits,
+      #dropsYes => self agreed isNotEmpty
+    }
+
+  /// The record of the same as the branch has another commit by `stands`, or nil.
+  askedAfterPush: stands :: List(PullStand) -> JournalEvent | Nil =>
+    asked := self commitsAsked
+    open := stands select: [:s :: PullStand | s state =:= #open and: [s commit isNotEmpty]]
+    moved := open select: [:s :: PullStand | (asked at: s url ifAbsent: [s commit]) =/= s commit]
+    moved isEmpty ifTrue: [^nil]
+    now := moved inject: asked into: [:all :s :: PullStand | all at: s url put: s commit]
+    who := self agreed collect: [:a :: GateAnswer | a who]
+    lines := moved collect: [:s :: PullStand |
+      before := (asked at: s url) take: 12
+      gone := who isEmpty
+        ifTrue: ["Before that you were asked about {before}"]
+        ifFalse: ["The yes of {who join: ", "} was for {before}, so it doesn't count any more"]
+      "{s url} has another commit now, {s commit take: 12}. {gone}."
+    ]
+    merge := self merge match: [
+      m :: MergeQuestion -> open detect: [:s :: PullStand | s url =:= m url] ifNone: [nil]
+        |> match: [
+          s :: PullStand ->
+            MergeQuestion new: #{
+              #url => m url,
+              #commit => s commit,
+              #base => (s base isEmpty ifTrue: [m base] ifFalse: [s base]),
+              #isForeign => (self isForeign: s commit at: m url)
+            };
+          _ -> nil
+        ];
+      _ -> nil
+    ]
+    (self askedAnew: (lines join: "\n") about: now) match: [
+      x :: OpenGate -> x withMerge: merge |> event;
+      _ -> nil
+    ]
+
+  /// The service has merged the target branch into `before`. What was approved is still in it, so
+  /// that asks nobody again.
+  yesMovesFrom: before :: String to: commit :: String -> BlueprintWalk =>
+    all := self yesFor
+    before isEmpty ifTrue: [^self]
+    self
+      withYesFor: (all keys asList
+        inject: all
+        into: [:acc :name :: String |
+          {people, commits} := all at: name
+          now := commits keys asList
+            inject: commits
+            into: [:each :url :: String |
+              (commits at: url) =:= before ifTrue: [each at: url put: commit] ifFalse: [each]
+            ]
+          acc at: name put: {people, now}
+        ]
+      )
+
+  /// The approvals of several people between a push and the merge in the stage of now, each as
+  /// `{stage, people, commit}`: the commit of `pull` that they were for, or "" if that isn't known.
+  yesesFor: pull :: PushedPull -> List(Tuple(String, Integer, String)) =>
+    pushes := (self pushedIn add: pull stage) unique
+    names := pushes flatMap: [:name :: String |
+      way := WayToMerge new: #{
+        #blueprint => self.blueprint,
+        #pushes => name,
+        #merges => self stageName
+      }
+      way approvals
+    ]
+    // Whoever is asked at the stage that merges, or around it, is asked after the merge. So a yes
+    // from there was about an earlier round.
+    later := (WayToMerge new: #{
+      #blueprint => self.blueprint,
+      #pushes => pull stage,
+      #merges => self stageName
+    }
+    ) around: self stageName
+    (names unique reject: [:name :: String | later includes: name]) flatMap: [:name :: String |
+      gates := (self stageAt: name) gates
+      people := gates inject: 1 into: [:most :g :: GateSpec | most max: (g approvals ifNil: [1])]
+      isGiven := self told anySatisfy: [:each |
+        {at, _, answer} := each
+        at =:= name and: [gates anySatisfy: [:g :: GateSpec | Approvals isYes: answer answer at: g]]
+      ]
+      (isGiven and: [people > 1])
+        ifFalse: [#()]
+        ifTrue: [
+          {_, commits} := self yesFor at: name ifAbsent: [{people, #{}}]
+          #({name, people, commits at: pull url ifAbsent: [""]})
+        ]
+    ]
 
   openedOther: event :: JournalEvent -> BlueprintWalk =>
     asked := PushQuestion from: event
@@ -576,7 +756,10 @@ typed Value subclass: BlueprintWalk
     found := PullVerdict inGate: event
     self withPlace: #gate
       |> withHeard: nil
-      |> withChoice: (self.place =:= #hearing ifTrue: [nil] ifFalse: [self.choice])
+      |> withChoice: ((self.place =:= #hearing or: [self isUnfit])
+        ifTrue: [nil]
+        ifFalse: [self.choice]
+      )
       |> withPull: (found isNil ifTrue: [self pull] ifFalse: [self pull noted: found])
       |> withGateIsNews: (d includesKey: "closed")
       |> withGate: (d at: "gate")
@@ -1340,7 +1523,11 @@ typed Value subclass: BlueprintWalk
     refused := self mergeRefused or: [isNo and: [self pull pulls isNotEmpty]]
     // What a model makes of other words is no yes to a merge.
     merge := (isYes and: [self merge notNil]) ifTrue: [self merge withAnswer: answer] ifFalse: [nil]
+    given := (isYes and: [self pull pulls isNotEmpty])
+      ifTrue: [self yesFor at: self stageName put: {g approvals ifNil: [1], self commitsAsked}]
+      ifFalse: [self yesFor]
     said withoutQuestion
+      |> withYesFor: given
       |> withPlace: #done
       |> withTaskPoints: self taskPoints settled
       |> withMergeRefused: refused
@@ -1554,6 +1741,14 @@ typed Value subclass: BlueprintWalk
   decidedHere -> BlueprintWalk =>
     // What waited for an approval has passed its checks before that.
     self approving isNil ifFalse: [^self]
+    self isUndecided ifTrue: [^self]
+    self wayBegun
+
+  /// Whether somebody has to read the last answer first, or no way fits it.
+  isUndecided -> Boolean =>
+    self.place =:= #done and: [self isUnfit or: [self.choice isNil and: [self hasFit not]]]
+
+  wayBegun -> BlueprintWalk =>
     (self outcome hasVerdicts and: [self.passed > 0]) ifFalse: [^self]
     here := self outcome verdictHere
     (here isNil or: [here checks isEmpty and: [here pullRequestCheck isNil]]) ifTrue: [^self]
@@ -1570,6 +1765,7 @@ typed Value subclass: BlueprintWalk
       |> withHeard: nil
       |> withApproving: nil
       |> withAgreed: #()
+      |> withAskedCommits: #{}
       |> withRefused: 0
       |> withRefusal: nil
       |> withPassed: 0
@@ -1590,6 +1786,17 @@ typed Value subclass: BlueprintWalk
     ]
 
   next -> Decision =>
+    self upNext match: [
+      x :: OpenGate -> self about: x;
+      x :: HoldTask -> x otherwise match: [
+        open :: OpenGate -> x withOtherwise: (self about: open);
+        _ -> x
+      ];
+      other -> other
+    ]
+
+  /// The same without the commits that a question is about.
+  upNext -> Decision =>
     self isAtStop ifTrue: [^self talk holdAfter: self stage]
     write := self itemToWrite
     write isNil ifFalse: [^write]
@@ -1627,11 +1834,19 @@ typed Value subclass: BlueprintWalk
     ]
 
   awaitGate -> Decision =>
+    self asksWithoutCommit ifTrue: [
+      why := "It wasn't recorded which commit you were asked about. A yes from before doesn't count."
+      (self askedAnew: why about: #{}) match: [
+        x :: OpenGate -> ^x;
+        _ -> nil
+      ]
+    ]
     AwaitGate new: #{
       #stage => self stageName,
       #gate => self.gate,
       #pulls => (self wayWhenMerged isNil ifTrue: [#()] ifFalse: [self pull pulls]),
-      #shows => (self merge isNil ifTrue: [#()] ifFalse: [self pull pulls]),
+      #shows => (self commitsAsked isEmpty ifTrue: [#()] ifFalse: [self pull pulls]),
+      #commits => self commitsAsked,
       #isMain => self isUntilMainIsGreen,
       #saysClosed => self gateSaysClosed,
       #isGreen => self pull isGreen,
@@ -3432,7 +3647,9 @@ typed Value subclass: BlueprintWalk
     ready := self afterWait
     ready isNil ifFalse: [^ready]
     options := self options
-    self outcome hasVerdicts ifTrue: [
+    (self hasNoWay: options) ifTrue: [^self holdAfterNo]
+    isRead := options anySatisfy: [:o :: RoutingOption | o key =:= BlueprintWalk unfit]
+    (self outcome hasVerdicts and: [self.choice notNil or: [isRead not]]) ifTrue: [
       way := self followVerdict
       way isNil ifFalse: [^way]
     ]
@@ -3569,7 +3786,7 @@ typed Value subclass: BlueprintWalk
       #stage => self stageName,
       #name => self.gate,
       #prompt => (merge isNil
-        ifTrue: [self promptOf: found]
+        ifTrue: ["{self promptOf: found}{self commitText}"]
         ifFalse: [merge addedTo: (self promptOf: found)]
       ),
       #outputs => ((self decidesAt: found) isNil
@@ -3620,7 +3837,124 @@ typed Value subclass: BlueprintWalk
   openGate -> GateSpec | Nil =>
     self gatesLeft detect: [:g :: GateSpec | g when isNil] ifNone: [nil]
 
-  options -> List(RoutingOption) =>
+  options -> List(RoutingOption) => self fitting: self allOptions
+
+  isUnfit -> Boolean =>
+    self.choice match: [
+      c :: RoutingChoice -> c key =:= BlueprintWalk unfit;
+      _ -> false
+    ]
+
+  /// What the last answer at the gate that was just passed is: `#no`, `#open` for words that may
+  /// be one, and `#free` for all else. At a gate that only wants to know something, no answer is a
+  /// no: there "No, as CSV." says which way to go on.
+  answerKind -> #no | #open | #free =>
+    (self.place =:= #done and: [self.passed > 0 and: [self.answers isNotEmpty]]) ifFalse: [^#free]
+    given := self.answers last
+    given who =:= "the service" ifTrue: [^#free]
+    g := self gates at: self.passed
+    // Both answers about a duplicate have a way.
+    (self taskIssue decidesAt: g) isNil ifFalse: [^#free]
+    hasPushed := self pull pulls isNotEmpty and: [self pull isMerged not]
+    listed := BlueprintCodec answersOf: g
+    asks := self outcome claim match: [
+      said :: StageClaim -> said questionText isNotEmpty;
+      _ -> false
+    ]
+    // Each result that opens a gate has questions. Once something is pushed, they are about that.
+    decides := g approvals notNil or: [hasPushed or: [asks not and: [listed isNotEmpty]]]
+    decides ifFalse: [^#free]
+    text := given answer trim lowercase
+    ((HeardAnswer isPlain: text) or: [Approvals isDrop: text]) ifTrue: [^#no]
+    ((PushQuestion approves: text) or: [Approvals saysYes: text at: g]) ifTrue: [^#free]
+    // A button can say "Later" as well.
+    (hasPushed or: [HeardAnswer isAgainst: text]) ifTrue: [#open] ifFalse: [#free]
+
+  answerWays -> AnswerWays =>
+    AnswerWays
+      blueprint: self.blueprint
+      stage: self stageName
+      entered: self.attempts keys asList
+      pushes: self pushedIn
+
+  /// Those of `all` that the last answer can lead to, and that none of them fits.
+  fitting: all :: List(RoutingOption) -> List(RoutingOption) =>
+    kind := self answerKind
+    kind =:= #free ifTrue: [^all]
+    ways := self answerWays
+    // As after the merge.
+    isHarmless := all noneSatisfy: [:o :: RoutingOption | self is: o onwardIn: ways]
+    (kind =:= #open and: [isHarmless]) ifTrue: [^all]
+    isApproval := (self gates at: self.passed) approvals notNil
+    // Before anything is pushed, a definition can have a way for a no that goes on.
+    isStrict := isApproval or: [self pull pulls isNotEmpty or: [all size =:= 1]]
+    // Where the service decides, each way of the definition is that of the yes.
+    isPlain := self approvalPassed notNil and: [self approving isNil]
+    left := (kind =:= #no and: [isStrict])
+      ifFalse: [all]
+      ifTrue: [
+        all reject: [:o :: RoutingOption |
+          isWay := o key startsWith: "stage:"
+          isYes := (#("yes", "stay") includes: o key)
+            or: [isPlain and: [isWay or: [o key =:= "end"]]]
+          // The yes to another question would let it go on.
+          isGate := o key =:= "none" or: [o key startsWith: "gate:"]
+          isYes or: [isGate or: [self is: o onwardIn: ways]]
+        ]
+      ]
+    (self has: left thatFits: ways) ifTrue: [^left]
+    left add: (RoutingOption
+      key: BlueprintWalk unfit
+      condition: "The person doesn't agree, or wants something else, and none of the other ways does what they say. Nothing goes on then, and a person looks at it. Choose this too if you are in doubt."
+    )
+
+  /// Those of the service's own lead back, or end the task.
+  isOwnWay: o :: RoutingOption -> Boolean =>
+    (o key startsWith: "again") or: [#("drop", "stay") includes: o key]
+
+  is: o :: RoutingOption onwardIn: ways :: AnswerWays -> Boolean =>
+    (self isOwnWay: o) not and: [ways leadsOn: o key]
+
+  /// Whether one of them changes something, and doesn't only end the task.
+  has: left :: List(RoutingOption) thatFits: ways :: AnswerWays -> Boolean =>
+    left anySatisfy: [:o :: RoutingOption |
+      isOwn := #("yes", "stay", "drop") includes: o key
+      (o key startsWith: "again")
+        or: [(isOwn or: [(ways leadsOn: o key) or: [ways ends: o key]]) not]
+    ]
+
+  hasFit -> Boolean =>
+    (self options anySatisfy: [:o :: RoutingOption | o key =:= BlueprintWalk unfit]) not
+
+  hasNoWay: options :: List(RoutingOption) -> Boolean =>
+    self isUnfit or: [
+      self.choice isNil and: [options size =:= 1 and: [options first key =:= BlueprintWalk unfit]]
+    ]
+
+  /// Nothing goes on by itself then.
+  holdAfterNo -> Decision =>
+    g := self gates at: self.passed
+    said := (Excerpt line: self.answers last answer) take: 200
+    HoldTask
+      reason: "the answer to '{g name}' was no yes, and the definition has no way for it: {said}"
+      action: "try again to be asked once more, send it back to a stage, or cancel the task"
+      otherwise: (OpenGate new: #{
+        #stage => self stageName,
+        #gate => g name,
+        #prompt => (self promptOf: g),
+        #verdict => self approving
+      }
+      )
+      cause: #needsPerson
+
+  /// Which commit a yes is for, if the question doesn't say that by what it merges.
+  commitText -> String =>
+    commits := self commitsAsked
+    commits isEmpty ifTrue: [^""]
+    all := commits keys asList sort collect: [:url :: String | "commit {commits at: url} of {url}"]
+    "\n\nWith a yes, you approve {all join: " and "}."
+
+  allOptions -> List(RoutingOption) =>
     approval := self approvalPassed
     approval isNil ifFalse: [^self answerOptions: approval]
     self outcome hasVerdicts ifTrue: [^self outcome verdictOptions]
