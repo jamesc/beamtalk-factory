@@ -34,7 +34,7 @@ them, so that you find one from the other.
 | saves the plan | what Willow does with an approved plan at the work item or issue: in GitLab's own field for an agent's plan, or as a comment. Where it is saved is on the page of the plan. *Details* only says if that failed: *Not saved on #62: …* | `plan` below `issues` |
 | status of an issue on GitHub | GitHub's own status, or else only *open* and *closed* | |
 | status of a work item | GitLab's own status, or the label that stands for it, or else only *open* and *closed* | `status` below `labels` |
-| *has the status Planning now*, *is not set*, *leaves it alone for the rest of this task*, *has the status Backlog again, as before this task* | what came of the status that a stage gives the issue. Say *someone has changed*, as Willow doesn't know who | `status` of a stage, `StatusSet` |
+| *has the status Planning now*, *is not set*, *stays in Blocked: ann moved it there*, *has the status Backlog again, as before this task* | what came of the status that a stage gives the issue. Say *someone* if the tracker doesn't say who | `status` of a stage, `StatusSet` |
 | merge request | what GitLab calls a pull request, written `group/project!35`. The address of one is shown as a link with its number, `!41`, or `#7` for a pull request, and the whole address where the pointer rests | `items`, `pull` |
 | *who may not write to the project* | somebody without the role Developer or a higher one there. Their comments are left out, and their other texts are marked | `about` |
 | priority | how urgent an issue is, by the tracker's own names: *Urgent*, *High*, *Medium*, *Low*, or *none* | `priority` |
@@ -48,12 +48,13 @@ them, so that you find one from the other.
 | try | one attempt at a stage | `attempt`, `round` |
 | question | what a task asks you | `gate` |
 | entry check | a command that has to pass before the work of a stage starts | `entryChecks` |
-| exit check | a command that has to pass when the work of a stage is done | `exitChecks` |
+| exit check | anything that has to be right before a task leaves a stage: the foreman's check of the result, a command, one of Willow's own, or something on GitHub or GitLab, such as the pipeline, a review or an approval there. The list says who looks: *Foreman*, *Command*, *Willow*, *GitHub* or *GitLab* | `checkAs`, `exitChecks` |
+| *pipeline green*, *no conflict*, *review by Duo, no open threads*, *no changes requested*, *approved as the project's rules demand* | what an exit check on GitHub or GitLab asks for, the same words on every page | `waitFor` |
 | the name of a check, such as *Unit tests* | what the definition calls it; people read it in place of the command, as in *Unit tests failed* | `name` of an entry under `entryChecks` or `exitChecks`, and in `CheckStarted` and `CheckEnded` |
 | failure 2 of 3 | the second failure in a row of a stage's exit checks, or of its entry checks; a check that failed again without a new commit doesn't count. Not *try 2*, which is the second start of a stage | `failure` in `CheckEnded` |
 | the exit check `issue` | whether the task's issue has the labels, the priority and the assignee that the definition asks for; Willow looks itself, with no command | `issue` under `exitChecks` |
 | the exit check `commits` | whether the titles of the task's new commits look as the definition says; Willow looks itself, with no command | `commits` under `exitChecks` |
-| approval | the question at the end of a stage whether the task may go on; it is always asked. Other *questions* are asked only in some cases | `approvals`, `gate` without a condition |
+| approval | the question of Willow at the end of a stage whether the task may go on; it is always asked. One on GitHub or GitLab is an *exit check*. Other *questions* are asked only in some cases | `approvals`, `gate` without a condition |
 | passed on this commit before | a check that didn't run again, since nothing has changed since it passed | `CheckEnded` with that in `why` |
 | pull request green | what a stage waits for before it is over; with GitLab *merge request green* | `pullRequest: green` |
 | approvals on GitHub or GitLab, such as *1 of 2 approvals are there* | what the host wants before a merge, by its own rules; not the *approval* that Willow asks for | `waitFor: host-approvals` |
@@ -80,6 +81,7 @@ them, so that you find one from the other.
 | *to strike*, *to add*, *you decided against the foreman* | what the foreman's check wanted to change about the findings of a reviewer, and what you said to it | `doubted`, `missed`, `against` |
 | assumed | the issue leaves it open, and an agent has chosen it. *Decides what is built* if something else would be built otherwise | `assumptions` |
 | not as asked for | the task, the plan or the change is something else than what the issue wants. *Leave it as it is* takes it so | `intent`, `sameIntent` |
+| *Keep to the plan*, *Take it in* | the two answers if a review asks for something that nobody has decided | `findings` in `GateOpened`, `FindingsCompared` |
 | decided, decision | what a person said while the task was there and that changes what is wanted. It counts more than the issue | `decision` in `intent` |
 | point of the task; *met*, *not met*, *can't tell* | one thing that has to be so when the task is done, and what an agent has seen of it | `points`, `answersPoints` |
 | evidence | what an agent has run or looked at to say so, and what that showed | `evidence` |
@@ -112,7 +114,7 @@ them, so that you find one from the other.
 | Other reason | cause: none of these, or the full log doesn't say it | `other` |
 | Home | the first page: what needs you, what is in progress and what has ended | `/` |
 | Inbox | the page where you answer | `/inbox` |
-| Setup | the page with the stages, the agents and the settings | `/config` |
+| Setup | the page with the tabs *Stages*, *Agents and access*, and *Automations and limits* | `/config`, `/config/agents`, `/config/limits` |
 
 *Your turn* is not a step: it says that the task needs you.
 
@@ -128,7 +130,7 @@ them, so that you find one from the other.
 | Limit reached | it has used its tokens | `held`, with `budget` as `held` |
 | Working on it, in *Details* *Working on build: code*; *In progress* for the group | an agent or a check is running | `running` |
 | Waiting, and why | *Waiting for the pipeline of !41, for 3 min*, *Waiting for Duo's review of !41*, *Waiting for 1 approval on GitLab*, *Waiting for a free place: 1 other task runs*, *Waiting for another check*, *Goes on in 3 h: token limit* | `waiting`, `queued` |
-| No new tasks, and why | no task starts by itself, for a reason such as *paused by ann*, *the token limit for all tasks is reached*, *3 tasks in a row failed or got stuck* or *5 tasks need you*. Open tasks continue, and a person can start one anyway | `newTasks` |
+| No new tasks, and why | no task starts by itself, for a reason such as *paused by ann*, *the token limit for all tasks is reached*, *3 tasks in a row failed or got stuck*, *5 tasks need you* or *main of example/shop is red*. Open tasks continue, and a person can start one anyway | `newTasks` |
 | No status | the service doesn't answer for it | `silent` |
 | Being cancelled | | `cancelling` |
 | Done, Failed, Cancelled; *Finished* for the group | it is over. *Merged* in place of *Done* on Home if the service saw its pull request merged | `completed`, `failed`, `cancelled` |
@@ -220,8 +222,12 @@ and `(several stages)`. The last column of *Tokens* is the *total*.
 
 ## The Setup page
 
+One line below the title has the definition's name, its folder and when it was *loaded*. *Problems* stand above the tabs, on each of them.
+*Agents and access* has *Agents*, *Done by Willow and GitHub*, *Keys and repositories*, *What it may change* and *From other repositories*.
+*Automations and limits* has *Automations*, *Limits* and *Settings*. A limit has what is *used* of it, what there is *at most*, and what happens *when it is reached*.
+
 One stage or part is *selected*. Its panel has, in this order, *Entry checks*, *Instructions*, *Input*,
-*Parts*, *Output*, *Questions*, *Exit checks*, *Waits for*, *Approval*, and *Results* or *Next*. Beside a label stands when its part
+*Parts*, *Output*, *Questions*, *Exit checks*, *Approval*, and *Results* or *Next*. Beside a label stands when its part
 happens, or who does it. *Questions* says so too if they are asked after the exit checks. A stage with parts is *led by* an agent.
 A box says *problem* if the permissions don't allow what its stage does. On a phone, *all* selects the stage around the parts.
 

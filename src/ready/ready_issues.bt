@@ -1,0 +1,112 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ReadyIssues — the open issues that could be started next, of every factory of the service.
+///
+/// It answers at once with what it knows, and reads only because somebody asks: each place at most
+/// every `ReadyPlace everyMs`, and each by a `ReadyReader` of its own. So it asks no host while
+/// nobody looks at Home, and a host that doesn't answer holds up neither a page nor a task.
+typed Server subclass: ReadyIssues
+  state: settings :: FactorySettings
+  /// Answers `nowMs`.
+  state: clock :: Dynamic = Time
+  /// The stores by the name of the factory, or "" if there is only one. Tests give them; the others
+  /// are looked up.
+  state: stores :: Dictionary(String, FactoryStore) = #{}
+  /// The places of each factory. One whose definition wasn't looked at yet isn't there.
+  state: places :: Dictionary(String, List(ReadyPlace)) = #{}
+  /// The readers at work, by `{factory, place}`: the call, what was asked, since when, and who
+  /// reads.
+  state: calls :: Dictionary(Tuple(String, String), Tuple) = #{}
+  /// After that a reader counts as lost.
+  state: lostMs :: Integer = 600000
+
+  now -> Integer => self.clock nowMs
+
+  /// The places of `factory`, nil for the only one, with what is known of them, or nil if nothing
+  /// is known yet. What is too old is read afterwards.
+  of: factory :: String | Nil -> List(ReadyPlace) | Nil =>
+    name := factory ifNil: [""]
+    (self after: 0) look: name
+    self.places at: name ifAbsent: [nil]
+
+  look: name :: String -> Nil =>
+    own := name isEmpty ifTrue: [self.settings] ifFalse: [self.settings of: name]
+    own isNil ifTrue: [^nil]
+    factory := self definitionOf: name with: own
+    // The last ones stay while there is no definition that can be used.
+    factory isNil ifTrue: [^nil]
+    before := self.places at: name ifAbsent: [#()]
+    now := (ReadyPlace allOf: factory with: own) collect: [:p :: ReadyPlace |
+      p after: (before detect: [:b :: ReadyPlace | b name =:= p name] ifNone: [nil])
+    ]
+    self.places := self.places at: name put: now
+    items := own itemsFor: factory task: ""
+    now do: [:p :: ReadyPlace | self read: p of: name masked: items]
+    nil
+
+  definitionOf: name :: String with: own :: FactorySettings -> Factory | Nil =>
+    given := self.stores at: name ifAbsent: [nil]
+    [
+      store := given isNil
+        ifTrue: [ServicePart of: (FactoryStore named: own storeName)]
+        ifFalse: [given]
+      store current
+    ] on: ConcurrencyError do: [:_ | nil]
+
+  /// Has `place` read, if it is due and nobody is at it.
+  read: place :: ReadyPlace of: name :: String masked: items :: ItemSource -> Nil =>
+    (place isDueAt: self now) ifFalse: [^nil]
+    key := {name, place name}
+    (self.calls at: key ifAbsent: [nil]) match: [
+      {call, asked, since, reader} -> [
+        isLost := (Time monotonic: #millisecond) - since >= self.lostMs
+        // What is wanted can be something else by now.
+        (isLost or: [(place after: asked) =/= asked]) ifFalse: [^nil]
+        call cancel
+        // It would go on asking the host for nobody.
+        reader kill
+      ] value;
+      _ -> nil
+    ]
+    reader := ReadyReader spawn
+    call := (self ask: reader then: #answered:key:for: withArguments: #(key, place))
+      read: place
+      masked: items
+    self.calls := self.calls at: key put: {call, place, Time monotonic: #millisecond, reader}
+    nil
+
+  /// Those who read at the moment.
+  readers -> List(ReadyReader) =>
+    self.calls values asList collect: [:entry |
+      {_, _, _, reader} := entry
+      reader
+    ]
+
+  answered: answer :: Result(Tuple, Exception)
+      key: key :: Tuple(String, String)
+      for: asked :: ReadyPlace -> Nil =>
+    self.calls := self.calls removeKey: key
+    {name, _} := key
+    known := self.places at: name ifAbsent: [#()]
+    self.places := self.places
+      at: name
+      put: (known collect: [:p :: ReadyPlace |
+        // The definition may ask for something else by now.
+        isIt := p name =:= asked name and: [(asked after: p) =:= p]
+        isIt ifTrue: [self told: answer by: p] ifFalse: [p]
+      ]
+      )
+    nil
+
+  told: answer :: Result(Tuple, Exception) by: place :: ReadyPlace -> ReadyPlace =>
+    answer match: [
+      Result ok: {#read, issues, url} -> place read: issues url: url at: self now;
+      Result ok: _ -> place;
+      Result error: e -> [
+        why := e hint ifNil: [e message]
+        why =:= place trouble
+          ifFalse: [Logger warning: "open issues: {place name} can't be read: {why}"]
+        place failed: why at: self now
+      ] value
+    ]

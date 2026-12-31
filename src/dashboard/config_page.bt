@@ -15,47 +15,57 @@
 typed Object subclass: ConfigPage
 
   class show: request :: HTTPRequest context: context :: DashboardContext -> HTTPResponse =>
-    (context several notNil and: [context factory isNil]) ifTrue: [^self factoriesIn: context]
-    data := self dataIn: context
-    asked := request queryParams at: "stage" ifAbsent: [""]
-    choice := self choiceIn: data at: asked
+    self show: request tab: #stages context: context
+
+  class show: request :: HTTPRequest
+      tab: tab :: ConfigTabName
+      context: context :: DashboardContext -> HTTPResponse =>
+    (context several notNil and: [context factory isNil])
+      ifTrue: [^self factoriesIn: context tab: tab]
+    data := self dataIn: context tab: tab
+    asked := tab =:= #stages ifTrue: [request queryParams at: "stage" ifAbsent: [""]] ifFalse: [""]
     // A screen reader begins with the title, so that has the stage that was selected.
-    title := (choice isNil or: [asked isEmpty])
-      ifTrue: ["Setup - Willow"]
-      ifFalse: ["{choice title} - Setup - Willow"]
+    choice := asked isEmpty ifTrue: [nil] ifFalse: [self choiceIn: data at: asked]
+    place := tab =:= #stages
+      ifTrue: [choice isNil ifTrue: [""] ifFalse: ["{choice title} - "]]
+      ifFalse: ["{ConfigTab label: tab} - "]
     // An automation says who switched it off.
-    main := (PeopleNames of: context) in: (self body: data at: asked) after: ", by "
+    main := (PeopleNames of: context) in: (self tab: tab in: data at: asked) after: ", by "
+    script := tab =:= #stages ifTrue: [ConfigTab script] ifFalse: [""]
     chosen := FactoryChoice chosenIn: context
     crumbs := chosen isNil ifTrue: [Crumbs new] ifFalse: [Crumbs setup to: "Factory {chosen}"]
     frame := PageFrame of: (Inbox of: context) at: #config
       |> withClasses: "config"
+      |> withLinks: script
       |> withCrumbs: crumbs
-    DashboardReply html: 200 body: (frame page: title main: main)
+    page := DashboardReply html: 200 body: (frame page: "{place}Setup - Willow" main: main)
+    script isEmpty ifTrue: [page] ifFalse: [DashboardReply allowing: "script-src 'self'; " in: page]
 
   /// If there are several factories, also the `choice` of one, as HTML, and the links between the
   /// stages have it in them.
-  class dataIn: context :: DashboardContext -> Dictionary(String, Dynamic) =>
+  class dataIn: context :: DashboardContext
+      tab: tab :: ConfigTabName -> Dictionary(String, Dynamic) =>
     data := (ConfigData of: context) asJson
     scope := data at: "stages"
     chosen := FactoryChoice chosenIn: context
     chosen isNil ifTrue: [^data]
-    more := data at: "choice" put: (FactoryChoice barIn: context at: "/config")
+    more := data at: "choice" put: (FactoryChoice barIn: context at: (ConfigTab path: tab))
       |> at: "chosen" put: chosen
     scope isNil ifTrue: [more] ifFalse: [more at: "stages" put: (scope at: "factory" put: chosen)]
 
   /// A line for each factory. Each has a page of its own.
-  class factoriesIn: context :: DashboardContext -> HTTPResponse =>
-    rows := (FactoryApi all: context) collect: [:f | self factory: f]
+  class factoriesIn: context :: DashboardContext tab: tab :: ConfigTabName -> HTTPResponse =>
+    rows := (FactoryApi all: context) collect: [:f | self factory: f tab: tab]
     body := "<h1>Setup</h1><p class=""muted"">Each factory has its own definition, permissions and keys.</p><ul class=""factories"">{rows join: ""}</ul>"
     frame := PageFrame of: (Inbox of: context) at: #config |> withClasses: "config"
     DashboardReply html: 200 body: (frame page: "Setup - Willow" main: body)
 
-  class factory: f :: Dictionary(String, Dynamic) -> String =>
+  class factory: f :: Dictionary(String, Dynamic) tab: tab :: ConfigTabName -> String =>
     name :: String := f at: "name"
     works :: List(String) := f at: "worksOn"
     problems :: List(String) := f at: "problems"
     {word, kind} := self wordFor: (f at: "state") problems: problems size
-    link := Html link: (FactoryChoice address: "/config" of: name) label: name
+    link := Html link: (ConfigTab address: tab of: name) label: name
     "<li><b>{link}</b><span>{Html text: (works join: ", ")}</span><span class=""{kind}"">{Html text: word}</span></li>"
 
   class wordFor: state :: String problems: count :: Integer -> Tuple(String, String) =>
@@ -78,13 +88,50 @@ typed Object subclass: ConfigPage
       ifTrue: [nil]
       ifFalse: [StageChoice in: scope at: asked]
 
-  class body: data :: Dictionary(String, Dynamic) -> String =>
-    self body: data at: ""
-
-  /// `asked` is the address of a stage, or "".
-  class body: data :: Dictionary(String, Dynamic) at: asked :: String -> String =>
+  /// One tab. `asked` is the address of a stage, or "".
+  class tab: tab :: ConfigTabName
+      in: data :: Dictionary(String, Dynamic)
+      at: asked :: String -> String =>
     definition := data at: "definition"
-    problems := data at: "problems"
+    isRead := (definition at: "name" ifAbsent: [nil]) notNil
+    hasStages := (data at: "stages") notNil
+    all := tab matchExhaustive: [
+      #stages -> #({"stages", "Stages", self stages: data at: asked});
+      #agents -> self agentsAndAccess: data;
+      #limits ->
+        #(
+          {"automations", "Automations", self automations: (data at: "automations")},
+          {"limits", "Limits", ConfigUse html: (data at: "use")},
+          {"settings", "Settings", self settings: data}
+        )
+    ]
+    // Much isn't known as long as the files can't be read.
+    shown := isRead
+      ifTrue: [all]
+      ifFalse: [
+        all reject: [:part |
+          {id, _, html} := part
+          html isEmpty or: [
+            (#("stages", "automations", "imports", "secrets") includes: id) and: [hasStages not]
+          ]
+        ]
+      ]
+    sections := shown collect: [:part |
+      {id, title, html} := part
+      // The tab says it already.
+      heard := id =:= "stages" ifTrue: [" class=""heard"""] ifFalse: [""]
+      "<h2 id=""{id}""{heard}>{Html text: title}</h2>{html}"
+    ]
+    main := shown isEmpty
+      ifTrue: ["<p>This tab is empty until the files can be read.</p>"]
+      ifFalse: [sections join: ""]
+    "<h1>Setup</h1>{data at: "choice" ifAbsent: [""]}{self definition: definition}"
+      ++ "<p class=""muted"">This page is read-only. To change the definition, edit its files: they are loaded within seconds, without a restart.</p>"
+      ++ (self state: definition) ++ (self problems: (data at: "problems"))
+      ++ (ConfigTab bar: tab of: (data at: "chosen" ifAbsent: [nil])) ++ main
+
+  class agentsAndAccess: data :: Dictionary(String, Dynamic)
+      -> List(Tuple(String, String, String)) =>
     hasStages := (data at: "stages") notNil
     used := hasStages ifTrue: [ConfigStage workersIn: (data at: "stages")] ifFalse: [#()]
     workers := data at: "workers"
@@ -93,43 +140,12 @@ typed Object subclass: ConfigPage
     done := services isEmpty
       ifTrue: [#()]
       ifFalse: [#({"services", ConfigWorker servicesTitle: workers, services})]
-    parts := #(
-      {"stages", "Stages", self stages: data at: asked},
-      {"workers", "Agents", ConfigWorker agents: workers usedBy: used in: chosen}
-    ) ++ done
+    #({"workers", "Agents", ConfigWorker agents: workers usedBy: used in: chosen}) ++ done
       ++ #(
-        {"automations", "Automations", self automations: (data at: "automations")},
-        {
-          "secrets",
-          "Keys",
-          (self secrets: (data at: "secrets")) ++ (ConfigLimits html: (data at: "limits"))
-        },
+        {"secrets", "Keys and repositories", self keysAndRepositories: data},
         {"pushes", "What it may change", self changes: data},
-        {"imports", "From other repositories", self imports: data},
-        {"settings", "Settings", self settings: data}
+        {"imports", "From other repositories", self imports: data}
       )
-    shown := (definition at: "name" ifAbsent: [nil]) notNil
-      ifTrue: [parts]
-      ifFalse: [
-        parts reject: [:part |
-          {id, _, html} := part
-          html isEmpty or: [
-            (#("stages", "automations", "imports", "secrets") includes: id) and: [hasStages not]
-          ]
-        ]
-      ]
-    links := shown collect: [:part |
-      {id, title, _} := part
-      Html link: "#{id}" label: title
-    ]
-    sections := shown collect: [:part |
-      {id, title, html} := part
-      "<h2 id=""{id}"">{Html text: title}</h2>{html}"
-    ]
-    "<h1>Setup</h1>{data at: "choice" ifAbsent: [""]}<p class=""muted"">This page is read-only. To change a setting, edit the files.</p>"
-      ++ (self state: definition) ++ (self problems: problems)
-      ++ "<div class=""parts"" role=""navigation"" aria-label=""On this page"">{links join: ""}</div>"
-      ++ (self definition: definition) ++ (sections join: "")
 
   // --- What is wrong ---
 
@@ -141,11 +157,8 @@ typed Object subclass: ConfigPage
       ifTrue: ["Their contents can't be shown until they are corrected."]
       ifFalse: ["This page shows their contents, which are not in use."]
     {kind, text} := (d at: "state") match: [
-      "current" ->
-        {
-          "status",
-          "The current files are in use, loaded {loaded}. Changes are loaded within seconds, without a restart."
-        };
+      // The line above has all that there is to say.
+      "current" -> {"", ""};
       "changed" ->
         {
           "alert",
@@ -163,7 +176,7 @@ typed Object subclass: ConfigPage
           "The service doesn't answer, so it isn't known which files are in use. Reload this page in a moment."
         }
     ]
-    "<p class=""{kind}"">{Html text: text}</p>"
+    text isEmpty ifTrue: [""] ifFalse: ["<p class=""{kind}"">{Html text: text}</p>"]
 
   class ago: time :: Integer | Nil -> String =>
     time isNil ifTrue: ["at a time that isn't known"] ifFalse: [Html ago: time]
@@ -190,61 +203,80 @@ typed Object subclass: ConfigPage
     "<span><code>{Html text: file}</code>{at}{in}</span>"
 
   // --- The parts ---
+
+  /// Its name, its folder and when it was loaded, in one line.
   class definition: d :: Dictionary(String, Dynamic) -> String =>
     directory := d at: "directory" ifAbsent: [nil]
     directory isNil ifTrue: [^""]
-    rows := #({"Directory", "<code>{Html text: directory}</code>"})
     name := d at: "name" ifAbsent: [nil]
-    name isNil ifFalse: [
-      about := d at: "description"
-      repositories := (d at: "repositories") collect: [:r |
-        note := (r at: "deferred") ifTrue: [" (only for agents that name it)"] ifFalse: [""]
-        "{Html text: (r at: "name")}{note}"
-      ]
-      unused := d at: "unused"
-      rows := (#({"Name", Html text: name})
-        ++ (about isNil ifTrue: [#()] ifFalse: [#({"About", Html text: about})]) ++ rows
-      )
-        ++ #(
-          {
-            "Repositories",
-            repositories isEmpty ifTrue: ["none"] ifFalse: [repositories join: "<br>"]
-          },
-          {
-            "Format",
-            "Open Factory Spec {Html text: ((d at: "format") ifNil: ["of a version that isn't known"])}"
-          }
-        )
-        ++ (unused isEmpty
-          ifTrue: [#()]
-          ifFalse: [
-            #(
-              {
-                "Not used",
-                "{Html text: (unused join: ", ")}: this version of the service ignores them"
-              }
-            )
-          ]
-        )
+    called := name isNil ifTrue: [""] ifFalse: ["<b>{Html text: name}</b> "]
+    time := d at: "loadedAt" ifAbsent: [nil]
+    loaded := time isNil
+      ifTrue: [""]
+      ifFalse: [" <span>loaded {Html text: (Html ago: time)}</span>"]
+    "<p class=""defined"">{called}<code>{Html text: directory}</code>{loaded}</p>"
+
+  class about: d :: Dictionary(String, Dynamic) -> String =>
+    (d at: "description" ifAbsent: [nil]) match: [
+      text :: String -> "<p>{Html text: text}</p>";
+      _ -> ""
     ]
-    "<h2 id=""definition"">Definition</h2>{IssuePage list: rows}"
+
+  /// The format, and what the definition has that Willow doesn't use.
+  class formatOf: d :: Dictionary(String, Dynamic) -> String =>
+    (d at: "name" ifAbsent: [nil]) isNil ifTrue: [^""]
+    format := (d at: "format") ifNil: ["of a version that isn't known"]
+    unused :: List(String) := d at: "unused"
+    ignored := unused isEmpty
+      ifTrue: [""]
+      ifFalse: [
+        " This version of Willow ignores these parts of the definition: {Html text: (unused join: ", ")}."
+      ]
+    " The definition has the format Open Factory Spec {Html text: format}.{ignored}"
+
+  class repositoriesOf: d :: Dictionary(String, Dynamic) -> String =>
+    (d at: "name" ifAbsent: [nil]) isNil ifTrue: [^""]
+    names := (d at: "repositories") collect: [:r |
+      note := (r at: "deferred") ifTrue: [" (only for agents that name it)"] ifFalse: [""]
+      "{Html text: (r at: "name")}{note}"
+    ]
+    names isEmpty
+      ifTrue: ["<p>The definition has no repositories.</p>"]
+      ifFalse: ["<p>Repositories of the definition: {names join: ", "}</p>"]
 
   class stages: data :: Dictionary(String, Dynamic) at: asked :: String -> String =>
     choice := self choiceIn: data at: asked
     foreman := (data at: "definition") at: "foreman" ifAbsent: [""]
-    choice isNil
+    way := choice isNil
       ifTrue: [
-        "<p>There are no stages: the agent {ConfigWorker link: foreman} does all of a task.</p>"
+        "<p>There are no stages: the agent {ConfigWorker link: foreman in: (data at: "chosen" ifAbsent: [nil])} does all of a task.</p>"
       ]
       ifFalse: [ConfigStage way: choice]
+    (self about: (data at: "definition")) ++ way
 
   class automations: all :: List(Dictionary(String, Dynamic)) | Nil -> String =>
     all isNil ifTrue: [^"<p>Status unknown: the service is busy or needs a restart.</p>"]
     all isEmpty ifTrue: [^"<p>None: every task is started by a person.</p>"]
-    items := all collect: [:a |
-      "<li><b>{Html text: (a at: "name")}</b><span>starts {Html text: (a at: "target")}</span><span class=""muted"">{Html text: (a at: "text")}</span></li>"
+    rows := all collect: [:a |
+      most := (a at: "tokens") match: [
+        count :: Integer -> "{TokenCount short: count} tokens";
+        _ -> "no limit"
+      ]
+      #(
+        "<b>{Html text: (a at: "name")}</b>",
+        Html text: (a at: "target"),
+        Html text: (a at: "about"),
+        most
+      )
     ]
-    "<ul class=""settings"">{items join: ""}</ul>"
+    ConfigTable
+      kind: "automated"
+      headings: #("Automation", "Starts", "When", "A run may use")
+      rows: rows
+
+  class keysAndRepositories: data :: Dictionary(String, Dynamic) -> String =>
+    (self repositoriesOf: (data at: "definition")) ++ (self secrets: (data at: "secrets"))
+      ++ (ConfigLimits html: (data at: "limits"))
 
   /// Each key stands where it is used. So this has only those that nothing uses.
   class secrets: all :: List(Dictionary(String, Dynamic)) -> String =>
@@ -252,7 +284,7 @@ typed Object subclass: ConfigPage
     unused := all reject: [:s | ConfigData isUsed: s]
     names := unused collect: [:s | ConfigWorker secret: s]
     rest := unused isEmpty ifTrue: [""] ifFalse: ["<p>Not used: {names join: ", "}</p>"]
-    "<p>The tables above name each key where it is used, and say whether it was set when the service was started. Keys that write to repositories and issues are below. No value is ever shown.</p>{rest}"
+    "<p>Each key is named where it is used, with whether it was set when the service was started. Its value is never shown.</p>{rest}"
 
   /// Where the service itself changes something: the code, and issues.
   class changes: data :: Dictionary(String, Dynamic) -> String =>
@@ -440,15 +472,20 @@ typed Object subclass: ConfigPage
 
   class settings: data :: Dictionary(String, Dynamic) -> String =>
     service := data at: "service"
-    items := (data at: "settings") collect: [:s |
+    rows := (data at: "settings") collect: [:s |
       default := (s at: "isDefault")
         ifTrue: [" <span class=""muted"">(the default)</span>"]
         ifFalse: [""]
       name := s at: "name"
       title := SettingsConfig titles at: name ifAbsent: [""]
-      "<li><span><b>{Html text: title}</b><br><code>{Html text: name}</code></span><span>{Html text: (s at: "value")}{default}</span><span class=""muted"">{Html text: (s at: "meaning")}</span></li>"
+      #(
+        "<b>{Html text: title}</b><br><code>{Html text: name}</code>",
+        "{Html text: (s at: "value")}{default}",
+        Html text: (s at: "meaning")
+      )
     ]
+    table := ConfigTable kind: "values" headings: #("Setting", "Value", "Meaning") rows: rows
     unknown := "a version that isn't known"
     factory := (service at: "factory") ifNil: [unknown]
     beamtalk := (service at: "beamtalk") ifNil: [unknown]
-    "<p>The service was started {Html ago: (service at: "startedAt")} and read these settings and the permissions file then. Changes of them count after a restart. It is Willow {Html text: factory} on Beamtalk {Html text: beamtalk}.</p><ul class=""settings"">{items join: ""}</ul>"
+    "<p>The service was started {Html ago: (service at: "startedAt")} and read these settings and the permissions file then. Changes of them count after a restart. It is Willow {Html text: factory} on Beamtalk {Html text: beamtalk}.{self formatOf: (data at: "definition")}</p>{table}"

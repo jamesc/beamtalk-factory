@@ -1,0 +1,101 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// FindingsJob — has the foreman compare what a review asks for with the issue and the plan, in a
+/// process of its own. It ends after its one answer, and writes nothing. If the task dies, it stops
+/// the run and ends; one that was cut off is simply done again.
+///
+/// See `ForemanRun` for what the foreman can do.
+typed Server subclass: FindingsJob
+  state: waiter :: ReplyTo | Nil = nil
+  state: ownerRef :: Reference | Nil = nil
+  state: spec :: RunSpec | Nil = nil
+  state: run :: Run | Nil = nil
+  state: runRef :: Reference | Nil = nil
+  state: said :: String = ""
+  state: usage :: Dictionary | Nil = nil
+
+  /// Answers `{#said, text, more}` with what the foreman said and what goes into the record,
+  /// `{#failed, why, more}` if the turn came to nothing, or `{#busy, why}`, `{#lacks, why}` and
+  /// `{#signedOut, why}` as `ResultJob` does.
+  compare: prompt :: String
+      about: stage :: String
+      with: spec :: RunSpec
+      in: settings :: FactorySettings
+      for: owner :: Actor -> Tuple =>
+    self.waiter := self deferReply
+    self.ownerRef := owner monitor
+    self.spec := spec
+    run := Run start: spec owner: self registry: settings registry
+    self.run := run
+    self.runRef := run monitor
+    run turn: prompt title: "a look at the review findings of the stage {stage}"
+    run finish
+    {#none}
+
+  /// Nobody waits for the answer any more.
+  giveUp -> Nil =>
+    run := self.run
+    run isNil ifFalse: [run cancel!]
+    self.waiter := nil
+    self stop
+    nil
+
+  handleInfo: msg :: Object -> Nil =>
+    msg match: [
+      {#DOWN, ref, #process, _, _} -> self down: ref;
+      _ -> nil
+    ]
+    nil
+
+  down: ref :: Reference -> Nil =>
+    ref =:= self.ownerRef ifTrue: [^self giveUp]
+    ref =:= self.runRef ifTrue: [^self end: {#failed, "its run ended unexpectedly", self more}]
+    nil
+
+  // --- RunOwner ---
+  run: _ :: String journal: event :: JournalEvent -> Nil =>
+    event kind =:= #RunTurnCompleted ifFalse: [^nil]
+    self.said := "{(event data at: "text" ifAbsent: [nil]) ifNil: [""]}"
+    self.usage := (event data at: "usage") match: [
+      d :: Dictionary -> d;
+      _ -> nil
+    ]
+    nil
+
+  run: _ :: String event: _ :: RunEvent -> Nil => nil
+
+  run: _ :: String refused: _ :: RefusedCall -> Nil => nil
+
+  run: _ :: String finished: outcome :: RunOutcome -> Nil =>
+    err := outcome error
+    why := err isNil ifTrue: ["its run was stopped"] ifFalse: ["{err hint ifNil: [err message]}"]
+    outcome status matchExhaustive: [
+      #completed -> self end: {#said, self.said, self more};
+      #workspaceBusy -> self end: {#busy, why};
+      #needsMissing -> self end: {#lacks, why};
+      #signedOut -> self end: {#signedOut, why};
+      #failed -> self end: {#failed, why, self more};
+      #cancelled -> self end: {#failed, why, self more};
+      #cannotResume -> self end: {#failed, why, self more};
+      #serversMissing -> self end: {#failed, why, self more}
+    ]
+    nil
+
+  /// Who looked, and what it used.
+  more -> Dictionary =>
+    spec := self.spec
+    spec isNil ifTrue: [^#{}]
+    #{
+      "worker" => spec worker,
+      "model" => spec model,
+      "backend" => spec harnessType,
+      "usage" => self.usage
+    }
+
+  end: answer :: Tuple -> Nil =>
+    waiter := self.waiter
+    self.waiter := nil
+    waiter isNil ifFalse: [waiter reply: answer]
+    self stop
+    nil

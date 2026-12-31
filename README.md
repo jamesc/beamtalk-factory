@@ -7,7 +7,7 @@ assembly line. "Factory" is the word for a definition and for a running one.
 
 The runtime is being built in phases (see `SPEC.md`). `FactoryStore` loads and
 watches a factory tree, and `FactoryService` runs a task on the factory's
-foreman, or through the factory's blueprint with its questions. It also starts tasks [by a schedule](#tasks-by-a-schedule) and [when an issue in Linear or a work item on GitLab gets a label](#tasks-by-a-label-in-linear). An automation
+foreman, or through the factory's blueprint with its questions. It also starts tasks [by a schedule](#tasks-by-a-schedule) and [when an issue in Linear or on GitHub, or a work item on GitLab, gets a label](#tasks-by-a-label-in-linear). An automation
 with any other trigger, such as a label in Linear, is refused at load.
 
 ## Try it
@@ -306,6 +306,7 @@ for a few seconds.
 | `FACTORY_WEEK_TOKENS` | the same for 7 days | none: no limit |
 | `FACTORY_PAUSE_AFTER_FAILED` | tasks in a row that failed or got stuck before [no new one starts by itself](#no-new-tasks); `off` for never | 3 |
 | `FACTORY_PAUSE_AT_WAITING` | the same for tasks that need you at one time | 5 |
+| `FACTORY_PAUSE_ON_RED_MAIN` | whether no new task starts by itself while the main branch is red, and open ones wait for it; `yes` or `no` | `yes` |
 | `FACTORY_DEFAULT_HARNESS` | agent program of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
 | `FACTORY_LIVE_PAGES` | Home, the inbox and the task pages update without reloading. Set it to `no` if they say *Not connected* in your browser or network; then they reload every 10 seconds. If a page says that its scripts didn't load, `willow status` says why | `yes` |
@@ -423,7 +424,7 @@ says which definition the task uses), `start:after:`, `begin:after:`, `status`,
   only one of them can stand. **Update a running factory before its definition changes over.** One from before `x-willow` doesn't refuse
   the new key: it ignores it without a word, and with it all entry and exit checks, the wait for the
   pull request and what is written to the issue. So load the new build first, then enter `willow check`. It has to have a line such as
-  `x-beamtalk, 1 entry check, 2 exit checks, pull request green at 1 stage` below that of the definition; without such a line the factory is still the old one. Then
+  `x-beamtalk, 1 entry check, 3 exit checks (2 run by Willow, 1 on GitHub or GitLab)` below that of the definition; without such a line the factory is still the old one. Then
   change the key, and look again: now it says `x-willow`, with the same numbers. The log has the same line at the start and
   after each change of the definition. Go back to an older build only after the definition has the old key again.
 - **When a new build needs a restart.** After a `git pull`, `:sync` is enough, except
@@ -1042,11 +1043,22 @@ tasks* and *Allow new tasks*. The same state begins without you, and ends by its
 | Tokens | [the tokens for all tasks](#a-token-limit-for-all-tasks) are used up | there are some again |
 | Failures | 3 tasks in a row failed or got stuck (`FACTORY_PAUSE_AFTER_FAILED`) | a task is done, or fewer are stuck |
 | Too much waits | 5 tasks need you (`FACTORY_PAUSE_AT_WAITING`) | fewer do |
+| Main is red | the last finished pipeline of the main branch failed (`FACTORY_PAUSE_ON_RED_MAIN`) | one passes |
 
-`willow resume` and the button in the inbox end the last two at once; the tasks that were there then don't count any more. A cancelled
+`willow resume` and the button in the inbox end the last three at once. The tasks that were there then don't count any more, and a red main branch doesn't until it was
+green once. A cancelled
 task doesn't count as failed, nor does one that you paused or that is at [its own token limit](#a-token-limit-for-a-task). With several
 factories failures count for each one, and what needs you for all together: that is one reason, and allowing new tasks
 of one factory ends it for all. The service looks every 20 seconds.
+
+**A red main branch.** The service asks GitHub or GitLab once a minute, for each repository of the definition that has an entry under
+`push` in the [permissions file](#what-agents-may-do), with the token of that entry. A factory waits only for its own repositories. If the
+host doesn't answer, no new reason begins; a branch that was red counts as red for one more hour, and `willow status` says that the host
+doesn't answer. A task that `startTask` starts to mend the main branch, since that was red after a merge, starts all the same.
+
+Open tasks wait too: if a pull request fails only with checks that fail on the main branch as well, its task doesn't go back to the agent
+but waits until the main branch is green. Then the service merges it into the branch, if the definition has `updateBranch`; otherwise the
+agent is told to. This isn't done for a task that was started while the main branch was red, as it may be there to mend that.
 
 - **What waits:** the runs of [automations](#tasks-by-a-schedule), the tasks of [missions](#missions-a-plan-of-many-tasks), and tasks that
   another task starts. Nothing is lost: a run that is due, a label that is set and the next task of a mission start once new tasks do.
@@ -3201,6 +3213,46 @@ automations:
 - **At most 100 work items** with one label are looked at, those that changed last.
 - **Not tried with the real GitLab.** It was built from GitLab's documentation and tested with a stand-in.
 
+### Tasks by a label on GitHub
+
+The same works with a label on an issue. The rules are those for [Linear](#labels), and here is what is different.
+
+**In the definition** the provider is `github`:
+
+```yaml
+triggers:
+  - provider: github
+    event: issue_labeled
+    filter:
+      labels:
+        in: [willow-ready]
+```
+
+**In your permissions file**:
+
+```yaml
+issues:
+  acme/shop: {token: GITHUB_TOKEN}   # the name of the variable; read access is enough for this
+automations:
+  ready-issues:
+    tokens: 3M
+    github:
+      repository: acme/shop          # the same name as under `issues`
+      people: [ann]                  # logins on GitHub; without it, everyone who may write to the repository counts
+      open: 1
+```
+
+- **Who can start work on your machine.** Only people who may write to the repository when Willow looks, also if `people` lists them. GitHub has a role *Triage*, with which one can set labels but not write.
+  Such a label doesn't count, nor does one that a bot, an app or a workflow has set. **But whoever holds a person's token can start work as that person**, agents included. So give no agent a token that may write there.
+- **The text of the issue can be a stranger's.** In a public repository anybody can open an issue, and your label starts work on it. Read it before you set the label. **Whoever opened the issue can still change it afterwards,** and the task reads what it says when the work begins. Agents are told if the title or the description is by somebody who may not write.
+- **When the label was set** and by whom comes from the events that GitHub keeps for each issue. If the last one for this label doesn't say that a person has set it, nothing starts. Nor does an issue with more than 500 events of any kind.
+- **What counts from now on only:** if the label is new or was renamed, or if you change `repository`, only labels count that are set after Willow has seen that.
+- **Somebody who may no longer write** starts nothing more. For the three issues that are next in line Willow asks again each time.
+- **A label on a pull request** starts nothing.
+- **One automation waits at one place.** Make a second one for another repository.
+- **At most 100 issues** with one label are looked at, those that changed last. A label with a comma in its name can't be used.
+- **Not tried with the real GitHub.** It was built from GitHub's documentation and tested with a stand-in.
+
 ### Missions: a plan of many tasks
 
 Work that is too large for one task, such as an epic, can be written down as a plan:
@@ -3348,28 +3400,46 @@ a worker that writes to the tracker has no titles.
 
 **Setup** (<http://127.0.0.1:8630/config>) shows what the service does with a task, who does
 it, and what they may do. Nothing can be changed there: the definition stays in its repository.
+It has three tabs: *Stages*, *Agents and access* (`/config/agents`), and *Automations and limits* (`/config/limits`). An older address with
+`#workers` or `#secrets` leads to the right tab.
 Each stage has a box, with a small one in it for each of its parts. A click on one shows all of it below, and its address,
 such as `/config?stage=build/code`, leads there again. Each agent is one row of a table, which opens on a click. An agent with a problem is open
-from the start, and a stage with one says *problem* in its box. The page shows
+from the start, and a stage with one says *problem* in its box.
 
-- **what is wrong**, at the top: where, and what to do. That is a definition that can't be used, a
-  secret that isn't set, and all else that `status` says;
-- **the definition**: whether the files as they are now are in use, and since when. If the changed
+Above the tabs, whichever is open, the page shows
+
+- **the definition**: its name, its folder and when it was loaded. If the changed
   files can't be used, the page says so and shows the version that open tasks continue with. If there is
   none, it shows as much of the files as can be read;
+- **what is wrong**: where, and what to do. That is a definition that can't be used, a
+  secret that isn't set, and all else that `status` says.
+
+*Stages* shows what the definition says it is for, and
+
 - **the stages** of a task: who does each, its *Instructions*, *Input* and *Output*, the *Entry checks* (`entryChecks`, before the work begins)
-  and *Exit checks* (`exitChecks`, when its work is done) with what follows if one fails, the *Questions* that it may ask you, what it *Waits for*, the *Approval* that it always asks for, and what comes *Next*. A stage whose agent gives
+  and *Exit checks* (all that has to be right before the task moves on, in its order) with what follows if something isn't, the *Questions* that it may ask you, the *Approval* that Willow always asks for, and what comes *Next*. A stage whose agent gives
   *Results* has those in place of *Next*, each with where it leads. A stage with parts shows their order, and each way that doesn't lead
   to the next part. The repository of a check is named if the definition has more than one. A text with a line at its side is
-  quoted from the definition, and most of those are written for the agent;
+  quoted from the definition, and most of those are written for the agent.
+
+*Agents and access* shows
+
 - **the agents**, a table: the stages that each works in, what it may do by the permissions file, its agent program and model, and its keys.
   Opened, a row shows its MCP servers, skills, plugins, instructions and the commands that it may run. Agents that no stage uses are one line below;
 - **what is done without an agent**, a table *Done by Willow and GitHub* (or *GitLab*): such as the push, the merge and what GitLab Duo writes. *Asks you* says
   when you are asked first, by the permissions and the definition together;
-- **the keys**: each where it is used, with whether it is set. Keys that nothing uses are listed as *Not used*;
+- **the keys**: each where it is used, with whether it is set. Below *Keys and repositories* are those that nothing uses, the repositories of the
+  definition, and which keys and repositories it [can use](#what-the-definition-may-use);
 - **what the service may change**: where it may push, and write in Linear;
-- **what comes from other repositories**, at which commit, and whether it is fetched;
-- **the settings**, each with a name, its variable, whether it is the default, and the versions.
+- **what comes from other repositories**, at which commit, and whether it is fetched.
+
+*Automations and limits* shows
+
+- **the automations**: what each starts, when, and how many tokens a run may use;
+- **the limits**: how many agents may work at once and how many do, and the tokens of a day, of a week and of a task, each with what is used and
+  what happens when it is reached;
+- **the settings**, each with a name, its variable, whether it is the default, the versions and the format of the definition, and what in the
+  definition this version ignores.
 
 A change of the definition shows when you load the page again. A task keeps the stages it was started
 with, and its page says so if Setup shows newer ones.
@@ -3448,11 +3518,11 @@ The same data is JSON, and programs can do there what the command line can:
 |---|---|
 | `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"stopNow": true` that they can be stopped at once, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can delete what is over, `"check": true` that it knows `POST /api/check`, and `"seen": true` that a failed one can be marked as seen. `images` is for `willow image build` |
 | `GET /api/budget` | what all tasks together have used: `day` and `week`, each with `limit` (null for none), `used` and `text`, then `near`, `usedUp`, `moreFrom` (in milliseconds, or null) and `raises`. `POST` it `{"tokens": 10000000}` for so many more at once; `"factoryBudget": true` of the service says that it knows this |
-| `GET /api/new-tasks` | [whether new tasks start by themselves](#no-new-tasks): `factories`, each with `factory` (null for the only one), `allowed`, `text` and `reasons`. A reason has its `kind` (`person`, `tokens`, `failed`, `waiting`, or `unread` if the file can't be read), `text`, `next` (what ends it) and `all` (whether it is for all factories). `notes` has the same as lines. `POST` it `{"paused": true}` or `{"paused": false}`, with `?factory=<name>` for one. `"newTasks": true` of the service says that it knows this |
+| `GET /api/new-tasks` | [whether new tasks start by themselves](#no-new-tasks): `factories`, each with `factory` (null for the only one), `allowed`, `text` and `reasons`. A reason has its `kind` (`person`, `tokens`, `failed`, `waiting`, `main`, or `unread` if the file can't be read), `text`, `next` (what ends it) and `all` (whether it is for all factories). `notes` has the same as lines. `POST` it `{"paused": true}` or `{"paused": false}`, with `?factory=<name>` for one. `"newTasks": true` of the service says that it knows this |
 | `POST /api/definition` | `{"folder": "/srv/app/factory"}` checks a definition in [another folder](#check-a-changed-definition): `ok`, `folder`, `problems` (at most 50) and `more`. `"definitionCheck": true` of the service says that it knows this |
 | `GET /api/review` | [looks back at finished tasks](#looking-back-at-finished-tasks): the last ten, with `?since=604800` those of so many seconds, with `?from=1797811200000` those since that time, or with `?tasks=12,15` these. `version`, `until`, `open` (how many tasks aren't finished; null with `tasks=`), `tasks`, `common`, `outlier`, `tokens`, `back`, `refused`, `time` (in milliseconds), `said`, `setups` and `changed`. `"review": true` of the service says that it knows this |
 | `GET /api/factories` | with [several repositories in one Willow](docs/factories.md): `factories`, each with `name`, `repository`, `worksOn`, `directory`, `state` and `problems`. Then every address takes `?factory=<name>`: a list is of that one only, and what starts something needs it. Without it that is refused with 400, the `code` `which_factory`, and the names in `factories`. Each task, question, mission and automation has its `factory`. `factories` of the service has the names |
-| `GET /api/config` | what the page *Setup* shows, under the same rule for secrets: `problems`, `definition` (its `state` is `current`, `changed`, `refused`, `loading` or `unknown`), `stages`, `workers`, `defaultPermission`, `pushes`, `secrets`, `imports`, `settings`, `service` and `notes` |
+| `GET /api/config` | what the page *Setup* shows, under the same rule for secrets: `problems`, `definition` (its `state` is `current`, `changed`, `refused`, `loading` or `unknown`), `stages`, `workers`, `defaultPermission`, `pushes`, `secrets`, `imports`, `automations`, `use` (what is used of the limits, null if the service doesn't say), `settings`, `service` and `notes` |
 | `POST /api/check` | `{}` [looks for all that tasks need](#all-that-is-missing-at-once), which starts programs and can take 45 seconds; `ok`, `items` (each with `group`, `name`, `use`, `says`, `detail` and a `state`, which is `ok`, `missing` or `unknown`) and `steps`, what to do about it |
 | `GET /api/inbox` | `count` and `items`: all that waits for you, the longest wait first |
 | `GET /api/tasks?page=1` | the tasks, newest first, 25 to a page |
