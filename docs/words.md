@@ -40,7 +40,7 @@ them, so that you find one from the other.
 | priority | how urgent an issue is, by the tracker's own names: *Urgent*, *High*, *Medium*, *Low*, or *none* | `priority` |
 | assignee | the person whom an issue is assigned to, or *nobody* | `assignee` |
 | stage | one part of the way of a task | `stage` |
-| agent | who does a stage. One that is the service itself says so | `worker` |
+| agent | who does a stage. A stage without one is *done by Willow* or *done by GitLab Duo*. Not *the service itself* | `worker` |
 | the foreman, the agent that checks results and picks the next stage | in full where it first stands, then *foreman* | `workerRole: foreman` |
 | agent program | Claude Code, Codex or GitLab Duo | `harness`, `backend` |
 | part | a stage inside another one | `blueprint` of a stage |
@@ -224,6 +224,11 @@ One stage or part is *selected*. Its panel has, in this order, *Entry checks*, *
 *Parts*, *Output*, *Questions*, *Exit checks*, *Waits for*, *Approval*, and *Results* or *Next*. Beside a label stands when its part
 happens, or who does it. *Questions* says so too if they are asked after the exit checks. A stage with parts is *led by* an agent.
 A box says *problem* if the permissions don't allow what its stage does. On a phone, *all* selects the stage around the parts.
+
+The table *Agents* has the columns *Agent*, *Works in*, *May*, *Runs with* and *Keys*. *Done by Willow and GitHub*, or *GitLab*, has *Name*, *Works in*,
+*Does*, *Asks you* and *Key*. A part stands with its stage, as in *build / try*. *May* is in a few words: *read*, *change files, run 6 commands* or *everything*.
+*Asks you* says when: *always* with the reason, *before each push*, *only if something isn't right*, *only if these files change* with their names, or *no*.
+A key is *set* or *not set*. What nothing uses is *Not used by any stage*, and a key *Not used*.
 
 ## Commands that an agent was not allowed to run
 
