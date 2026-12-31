@@ -833,8 +833,10 @@ keys missing too. Only names of keys are shown, never a value. The exit code is 
   - **Programs:** it looks in the copy whether the program of each entry and exit check is there, and of each command that you allow an agent. It runs none of them.
     For `python -m flake8` it asks Python whether it has the module.
   - **Hints:** commands between backticks in the repository's `AGENTS.md` and `CLAUDE.md`, and those in its CI configuration (`.github/workflows`, `.gitlab-ci.yml`), that
-    aren't in the environment or that no agent may run: *The CI runs flake8. It isn't in the environment, and no agent may run it.* A hint doesn't change the exit
-    code. The files are read as text, so it can miss a command, or name one that no task needs.
+    aren't in the environment or that no agent may run: *The CI runs flake8. It isn't in the environment, and no agent may run it.* Each says what to do if a
+    task needs the command. If none does, there is nothing to do, and a hint doesn't change the exit code. A tool that an allowed command or a check runs from the project's own environment
+    is no hint: `.venv/bin/python -m pytest`, `node_modules/.bin/eslint`, `npx eslint`, `poetry run`, `uv run` and `bundle exec` count for `pytest`, `python3 -m pytest` and so on, whichever form
+    `AGENTS.md` has. The agent is told so before it begins: *Here `pytest` is `.venv/bin/python -m pytest`*. The files are read as text, so it can miss a command, or name one that no task needs.
   - **By itself:** the service does the same once after the setup commands, the image or the repositories of the definition have changed. If no copy could be made, that is
     in the inbox until a check succeeds. The first definition that it sees is only noted.
   - **After an update** of Willow from a version without this check, restart the service once: `:sync` doesn't start the part that checks.
