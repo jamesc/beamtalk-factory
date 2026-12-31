@@ -41,6 +41,8 @@ typed Value subclass: FactoryCommand
       "                           commands in it, say what is missing, and delete it",
       "  factories                what the service works for, if that is several, and",
       "                           what is wrong with each",
+      "  pause                    let no new task start by itself; open ones continue",
+      "  resume                   let them start again",
       "  budget                   the tokens that all tasks used, and their limit",
       "  review [<task> ...]      what finished tasks have in common: the last ten,",
       "                           those of --since, or these. It runs no agent",
@@ -89,6 +91,7 @@ typed Value subclass: FactoryCommand
       "  --again            start: also if an open task has the same text;",
       "                     mission start: also if one with that name is open;",
       "                     image build: also if it is up to date",
+      "  --anyway           start: also while no new tasks start",
       "  --from <repo>      image build: whose scripts/setup-cloud.sh makes the image,",
       "                     such as acme/app; needed only for the first of a name",
       "  --now              stop: end what runs, and pause at once",
@@ -186,6 +189,8 @@ typed Value subclass: FactoryCommand
           do: [:_ :t | self done: t text: ((TaskText linesOf: t whole: true) join: "\n")];
       "check" when: [count =:= 0] -> self asking: [:c | self check: c];
       "factories" when: [count =:= 0] -> self asking: [:c | self factories: c];
+      "pause" when: [count =:= 0] -> (PauseCommand command: self) set: true;
+      "resume" when: [count =:= 0] -> (PauseCommand command: self) set: false;
       "budget" when: [count =:= 0] -> self asking: [:c | self budget: c];
       "review" when: [isReview] -> self asking: [:c | self review: rest with: c];
       "watch" when: [count =:= 0] -> self asking: [:c | self watcher watch: nil with: c];
@@ -491,7 +496,7 @@ typed Value subclass: FactoryCommand
   start: text :: String with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
     refusal := (self refusalFor: self.line after of: client) ifNil: [self refusalOfTokens: client]
     refusal isNil ifFalse: [^self refuse: refusal]
-    self start: text again: self.line again with: client
+    self start: text again: self.line again anyway: self.line anyway with: client
 
   /// As `refusalFor:of:`, for `--tokens`.
   refusalOfTokens: client :: ServiceClient -> CommandFailure | Nil =>
@@ -521,23 +526,38 @@ typed Value subclass: FactoryCommand
 
   start: text :: String
       again: again :: Boolean
+      anyway: anyway :: Boolean
       with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
     after := self.line after
     tokens := self.line tokens
     body :: Dictionary := #{"prompt" => text, "ifNotOpen" => again not}
+    anyway ifTrue: [body := body at: "anyway" put: true]
     after isEmpty ifFalse: [body := body at: "after" put: after]
     tokens isNil ifFalse: [body := body at: "tokens" put: tokens]
     (client post: "/api/tasks" body: body) match: [
       Result ok: answer -> self done: answer text: (self started: answer);
-      Result error: failure ->
-        failure code =:= "already_open"
-          ifTrue: [self start: text besides: failure with: client]
-          ifFalse: [self refuse: failure]
+      Result error: failure -> failure code match: [
+        "already_open" -> self start: text besides: failure anyway: anyway with: client;
+        "paused" -> self start: text held: failure again: again with: client;
+        _ -> self refuse: failure
+      ]
     ]
+
+  /// `failure` says why no new task starts now.
+  start: text :: String
+      held: failure :: CommandFailure
+      again: again :: Boolean
+      with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
+    self mayAsk
+      ifFalse: [^self refuse: (failure withText: "{failure text}; use --anyway to start this one")]
+    (self confirm: "{failure text}. Start it anyway?")
+      ifTrue: [self start: text again: again anyway: true with: client]
+      ifFalse: [self refuse: (CommandFailure refused: "nothing was started")]
 
   /// `failure` names the open task with the same text.
   start: text :: String
       besides: failure :: CommandFailure
+      anyway: anyway :: Boolean
       with: client :: ServiceClient -> Result(Integer, CommandFailure) =>
     what := "task {TaskText nameOf: failure body} is open and has the same text"
     self mayAsk ifFalse: [
@@ -545,7 +565,7 @@ typed Value subclass: FactoryCommand
       ^self refuse: (failure withText: why)
     ]
     (self confirm: "{what}. Start another one?")
-      ifTrue: [self start: text again: true with: client]
+      ifTrue: [self start: text again: true anyway: anyway with: client]
       ifFalse: [self refuse: (CommandFailure refused: "nothing was started")]
 
   /// The whole id first and two blanks after it, for scripts.
