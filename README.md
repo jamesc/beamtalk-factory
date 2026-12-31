@@ -1966,8 +1966,11 @@ that, and then the task waits again.
   is a draft until the pipeline has passed: see [What the pull request has to have](docs/definition.md#what-the-pull-request-has-to-have).
 - **If only the target branch has moved on**, Willow can merge it into the pull request without an agent. That takes
   [`updateBranch`](docs/definition.md#when-the-main-branch-has-moved-on) in the definition.
-- **After three times in a row** without green the task stops and needs you, and also if nothing came of it within `timeout`.
-  `willow retry` looks again first.
+- **After three times in a row** without green, with an agent's try in between each time, the task stops and needs you, and also if nothing came of it within `timeout`.
+  `willow retry` looks again first. What counts:
+  - What the foreman keeps from the agent, as it was decided before, is no try. The same thread on the same commit counts once.
+  - A thread or a review that no agent has had goes to the agent and begins a new row, unless a check has failed too.
+  - So that there is an end, the task also stops once something was wrong for the **sixth** time without green in between, whatever it was. After you were asked, both counts begin anew.
 - **If you merge it**, the stage is over. If you close it, the task stops and needs you. The service merges only if you [let it](#let-willow-merge), and after your yes.
 - **Whose comments count.** Those of people who may write to the repository, and of the bots that you list. Others
   reach no agent and don't hold anything up; `status` says how many were left out, and for bots the line for your permissions file. A comment is quoted to

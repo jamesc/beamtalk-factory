@@ -415,7 +415,7 @@ What isn't named isn't looked at, and no agent hears of it. If the pull request 
 `pipeline`. An entry with the first three and neither of the last two also waits for what else GitLab wants before a merge, such as an approval.
 
 If something is wrong, the task goes to `otherwise`, and the agent there gets what was found. After the third time in a row, or when `timeout` is over, the
-task needs you. After the third time its page says which review threads are still open, with the last comment and what the agent said about it.
+task needs you. A new review thread begins a new row, up to six times without green in between; see [what counts](../README.md#waiting-until-the-pull-request-is-green). After the third time its page says which review threads are still open, with the last comment and what the agent said about it.
 
 #### One after the other
 

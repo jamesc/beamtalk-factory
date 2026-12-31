@@ -1,0 +1,136 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Which looks at a pull request count, until a person has to look.
+TestCase subclass: PullWaitTest
+
+  thread: id last: last =>
+    #{
+      "key" => "thread {id}",
+      "last" => last,
+      "place" => "a.txt, line {id}",
+      "comments" => #(#{"author" => "helper[bot]", "text" => "Rename {id}."})
+    }
+
+  /// Threads as `{id, last comment}` that are found on `commit`.
+  threads: all on: commit =>
+    PullVerdict new: #{
+      #result => #red,
+      #why => "u has {all size} open review threads",
+      #threads => (all collect: [:each |
+        {id, last} := each
+        self thread: id last: last
+      ]
+      ),
+      #handed => (all
+        inject: #{}
+        into: [:acc :each |
+          {id, last} := each
+          acc at: "thread {id}" put: "{last} {commit}"
+        ]
+      )
+    }
+
+  failed =>
+    PullVerdict new: #{
+      #result => #red,
+      #why => "u has 1 failed check: `ci`",
+      #failed => #(#{"name" => "ci", "text" => "log"})
+    }
+
+  /// `wait` after a look, by way of the journal as this build writes it.
+  look: verdict in: wait =>
+    (wait awaited: 1) checked: (PullVerdict from: (verdict eventIn: "verify"))
+
+  /// The same as an earlier build wrote it.
+  earlier: verdict in: wait =>
+    event := verdict eventIn: "verify"
+    (wait awaited: 1) checked: (PullVerdict from: (event withData: (event data removeKey: "tries")))
+
+  testTheSameFailureThreeTimesIsForAPerson =>
+    two := self look: self failed in: (self look: self failed in: PullWait new)
+    self assert: two sendsBack
+    self
+      assert: (two nextIfRed: "build")
+      equals: "you have to look at it, since it is not green 3 times in a row"
+    three := self look: self failed in: two
+    self assert: three isBlocked
+    self assert: (three reason includesSubstring: "was not green 3 times in a row")
+    // After *Try again* an agent has two more tries.
+    four := self look: self failed in: three
+    five := self look: self failed in: four
+    self assert: (four sendsBack and: [five sendsBack])
+    self assert: (self look: self failed in: five) isBlocked
+
+  testANewThreadOnANewCommitGoesToTheAgent =>
+    one := self look: (self threads: #({1, "c1"}) on: "k1") in: PullWait new
+    two := self look: (self threads: #({1, "c2"}) on: "k2") in: one
+    three := self look: (self threads: #({2, "c3"}) on: "k3") in: two
+    self assert: three sendsBack
+    self assert: three rounds equals: 1
+    self assert: (three handed at: "thread 2") equals: "c3 k3"
+
+  testTheSameThreadOnTheSameCommitCountsOnce =>
+    one := self look: (self threads: #({1, "c1"}) on: "k1") in: PullWait new
+    two := self look: (self threads: #({1, "c2"}) on: "k1") in: one
+    self assert: two rounds equals: 1
+    self assert: two sendsBack
+    // On other commits it is the same matter again.
+    three := self look: (self threads: #({1, "c3"}) on: "k2") in: two
+    four := self look: (self threads: #({1, "c4"}) on: "k3") in: three
+    self assert: four isBlocked
+    self assert: (four reason includesSubstring: "3 times in a row")
+
+  /// A new thread is no way past a pipeline that keeps failing.
+  testAThreadBesideTheSameFailureChangesNothing =>
+    both := [:n | (self threads: #({n, "c{n}"}) on: "k{n}") withFailed: self failed failed]
+    two := self look: (both value: 2) in: (self look: (both value: 1) in: PullWait new)
+    self assert: (self look: (both value: 3) in: two) isBlocked
+
+  /// A bot that finds something else on each commit doesn't keep a task going for ever.
+  testSomethingNewEachTimeEndsToo =>
+    wait := PullWait new
+    1
+      to: PullWait maxFinds - 1
+      do: [:n |
+        wait := self look: (self threads: #({n, "c{n}"}) on: "k{n}") in: wait
+        self assert: wait sendsBack
+      ]
+    next := self threads: #({99, "c99"}) on: "k99"
+    self
+      assert: (wait nextIfRed: "build")
+      equals: "you have to look at it, since something is wrong for the 6th time without green in between"
+    held := self look: next in: wait
+    self assert: held isBlocked
+    self deny: (held handed includesKey: "thread 99")
+    self deny: (held reason includesSubstring: "in a row")
+    self assert: (held reason startsWith: "something was wrong with the pull request 6 times without green in between, the last time since u has 1 open"
+    )
+    again := self look: next in: held
+    self assert: again sendsBack
+    self assert: (self look: self failed in: again) sendsBack
+
+  testGreenBeginsAnew =>
+    green := PullVerdict new: #{#result => #green, #why => "u is green"}
+    two := self look: self failed in: (self look: self failed in: PullWait new)
+    after := self look: green in: two
+    self assert: (self look: self failed in: after) rounds equals: 1
+
+  /// What came next stands in their journals, so it has to come out in the same way.
+  testLooksOfAnEarlierBuildCountAsBefore =>
+    new := [:n | self threads: #({n, "c{n}"}) on: "k{n}"]
+    wait := PullWait new
+    held := (1 to: 7) asList collect: [:n |
+      wait := self earlier: (new value: n) in: wait
+      wait isBlocked
+    ]
+    self assert: held equals: #(false, false, true, false, false, true, false)
+
+  /// A task that an earlier build has stopped goes on with *Try again*.
+  testWhatAnEarlierBuildStoppedGoesToTheAgent =>
+    first := self earlier: (self threads: #({1, "c1"}) on: "k1") in: PullWait new
+    second := self earlier: (self threads: #({1, "c2"}) on: "k1") in: first
+    new := self threads: #({2, "c3"}) on: "k2"
+    held := self earlier: new in: second
+    self assert: held isBlocked
+    self assert: (self look: new in: held) sendsBack
