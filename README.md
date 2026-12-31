@@ -2769,7 +2769,7 @@ whether the token can read and write there.
 ##### What Willow writes to work items
 
 - **A work item for a task that has none.** If you start a task with text alone, Willow creates a work item once the first stage is done and the task has more work to do.
-  Title and description are what that stage says is asked for, or else your text; with `create: ask` you see both first. If the stage names an open work item of the project that asks for the same, the task takes that one.
+  Title and description are what that stage says is asked for, or else your text. The title is one line of at most 70 characters, unless you began your text with `Title:` and your own. With `create: ask` you see both first. If the stage names an open work item of the project that asks for the same, the task takes that one.
   From then on the task is about it. A task gets no work item if its text names one, a merge request or a Linear issue, if it ends with its first stage, or if an automation or a mission started it.
 - **Only one**, also after a restart or if GitLab's answer got lost: the description has a mark that isn't shown, and Willow looks for it before it creates one.
 - **The plan**, once you have approved it, with what you said about it. Only a stage whose result is a plan counts (`checkAs: plan`), with an approval on it or on the stage around it.
@@ -3296,7 +3296,8 @@ that starts a task is there too.
 
 **What a task is about** stands beside its number on every page, in `willow status` and in the JSON API
 (`title`, `issues`, `summary`). If its text only names an issue of Linear, such as `Do BT-12`, that is the title of the issue, with
-its name as a link. A task with words of its own keeps them, with the title of the issue below. The page of the
+its name as a link. A task with words of its own keeps them, with the title of the issue below. If they begin with a long
+sentence, the task gets the short title that its first stage gives it. To choose the title yourself, begin with a short line, or with `Title:`. The page of the
 task also has a summary: what the first stage understood, and until then how the description of the issue begins. The service reads the issue soon after
 the start, with the key that the operator's permissions name for the tracker. The task never waits for that, and no agent is asked. A definition without
 a worker that writes to the tracker has no titles.
