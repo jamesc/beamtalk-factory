@@ -1,0 +1,367 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// A task in which GitLab Duo writes the code; see `DuoTaskCase`.
+DuoTaskCase subclass: DuoTaskTest
+
+  testTheCodeOfTheFlowIsCheckedAndItsMergeRequestIsMarkedReady =>
+    self.book set: #script to: #(#(self passed: "ci"))
+    self within: [:here |
+      {fx, id} := here planned
+      fx until: [(fx statusOf: id) reason notNil and: [here duo asks > 1]]
+      said := (fx statusOf: id) reason
+      self assert: (said
+        includesSubstring: "GitLab Duo writes the code on GitLab, for at most 10 minutes"
+      )
+      self assert: (said includesSubstring: "/acme/app/-/automate/agent-sessions/7001")
+      sha := here flowEnds
+      fx awaitClosed: id
+      kinds := fx kinds: id
+      self assert: kinds last equals: #TaskCompleted
+      #(goal) := here duo goals
+      asked := (here of: #DuoAsked in: fx of: id) first data
+      self
+        assert: goal
+        equals: "[{asked at: "mark"}]\n\nDo what the plan says.\n\n# The approved plan\n\nChange a.txt to two.\n\n# How to work\n\nDo what the plan says and nothing else. Nobody can answer questions. Put all of it into one merge request to the default branch of this project."
+      done := (here of: #StageCompleted in: fx of: id)
+        detect: [:e | (e data at: "stage") =:= "build"]
+      outputs := done data at: "outputs"
+      self
+        assert: (outputs removeKey: "text")
+        equals: #{
+          "commit" => sha,
+          "pullRequest" => "https://github.com/acme/app/pull/7",
+          "branch" => "duo/feature/a-txt",
+          "session" => 7001,
+          "draft" => true
+        }
+      self
+        assert: done version
+        equals: 38
+      // The next stage has the code, and nothing else in its working copy.
+      seen := (here of: #StageCompleted in: fx of: id)
+        detect: [:e | (e data at: "stage") =:= "verify"]
+      self assert: ((seen data at: "outputs") at: "text") equals: "seen: two"
+      self assert: here book readied equals: 1
+    ]
+
+  /// The journal has no number, so one may run: it is not asked for again until a person says so.
+  testAStartWithoutAClearAnswerIsNeverRepeated =>
+    self.duo set: #answer to: {502, "<html>"}
+    self within: [:here |
+      {fx, id} := here planned
+      here awaitHeld: "it isn't known whether GitLab Duo has begun" in: fx of: id
+      Timer sleep: 200
+      self assert: here duo goals size equals: 1
+      here duo set: #answer to: nil
+      fx dispatcher retry: id
+      fx until: [(here of: #DuoStarted in: fx of: id) size =:= 1]
+      self assert: here duo goals size equals: 2
+      self assert: (here of: #DuoAsked in: fx of: id) size equals: 2
+    ]
+
+  /// As after a crash between the note and GitLab's answer.
+  testARestartAfterTheNoteStartsNothing =>
+    self.duo set: #answer to: {502, "<html>"}
+    self within: [:here |
+      {fx, id} := here planned
+      here awaitHeld: "it isn't known" in: fx of: id
+      here duo set: #answer to: nil
+      fx die
+      again := (here withFx: fx) revived
+      here awaitHeld: "it isn't known whether GitLab Duo has begun" in: again of: id
+      self assert: here duo goals size equals: 1
+    ]
+
+  testARestartGoesOnWithTheSameSession =>
+    self.book set: #script to: #(#(self passed: "ci"))
+    self within: [:here |
+      {fx, id} := here planned
+      fx until: [here duo asks > 0]
+      fx die
+      again := (here withFx: fx) revived
+      before := here duo asks
+      again until: [here duo asks > (before + 1)]
+      here flowEnds
+      again awaitClosed: id
+      self assert: here duo goals size equals: 1
+    ]
+
+  testARefusedStartIsSaidAndCanBeTriedAgain =>
+    self.duo set: #answer to: {403, #{"message" => "no credits"}}
+    self within: [:here |
+      {fx, id} := here planned
+      here awaitHeld: "GitLab has started no session of GitLab Duo" in: fx of: id
+      here duo set: #answer to: nil
+      fx dispatcher retry: id
+      fx until: [(here of: #DuoStarted in: fx of: id) size =:= 1]
+      self assert: here duo goals size equals: 2
+    ]
+
+  /// What GitLab says of the session, why the task needs a person, and how many are started once
+  /// they try again.
+  testWhatIsNoEndNeedsAPerson =>
+    #(
+      {"FAILED", "the session has failed", 2},
+      {"STOPPED", "the session was stopped on GitLab", 2},
+      {"IDLE", "the session is over without a merge request", 2},
+      {"INPUT_REQUIRED", "GitLab Duo waits for a person (input_required)", 1},
+      {"NEW_WORD", "GitLab says 'new_word' of the session", 1}
+    )
+      do: [:each |
+        {status, why, starts} := each
+        self.duo set: #status to: status
+        before := self.duo goals size
+        self within: [:here |
+          {fx, id} := here planned
+          here awaitHeld: why in: fx of: id
+          asks := here duo asks
+          fx dispatcher retry: id
+          fx until: [here duo asks > asks]
+          here awaitHeld: why in: fx of: id
+          self assert: {status, here duo goals size - before} equals: {status, starts}
+          fx close
+        ]
+      ]
+
+  testMoreTimeOnlyIfAPersonSaysSo =>
+    here := self withRoundMs: 300
+    here within: [:one |
+      {fx, id} := one planned
+      one awaitHeld: "GitLab Duo has not finished within" in: fx of: id
+      asks := one duo asks
+      Timer sleep: 200
+      self assert: one duo asks equals: asks
+      fx dispatcher retry: id
+      fx until: [one duo asks > (asks + 1)]
+      one awaitHeld: "GitLab Duo has not finished within" in: fx of: id
+      self assert: one duo goals size equals: 1
+    ]
+
+  testWhoCancelsHearsThatTheFlowMayGoOn =>
+    self within: [:here |
+      {fx, id} := here planned
+      fx until: [here duo asks > 0]
+      fx dispatcher cancel: id
+      fx awaitClosed: id
+      reason := (here of: #TaskCancelled in: fx of: id) last data at: "reason"
+      self assert: (reason
+        includesSubstring: "may still be running and cost credits: cancel it on http"
+      )
+      self assert: (reason includesSubstring: "agent-sessions/7001")
+    ]
+
+  /// Each of these isn't what the session was to make. Nothing is taken over.
+  testAMergeRequestThatIsNotTheTasksIsNotTaken =>
+    sha := self flowEnds
+    fine := #{"source_branch" => "duo/feature/a-txt", "sha" => sha}
+    other := DuoSite commit: sha
+    #(
+      {fine at: "author" put: #{"username" => "eve"}, #(other), "it doesn't belong to ann"},
+      {fine at: "target_branch" put: "release", #(other), "it doesn't lead to the default branch"},
+      {fine at: "source_project_id" put: 6, #(other), "its branch is in another project"},
+      {fine at: "state" put: "merged", #(other), "it is not open any more"},
+      {
+        fine,
+        #(other merge: #{"committer_name" => "Eve", "committer_email" => "eve@example.com"}),
+        "was not committed for ann"
+      },
+      {
+        fine,
+        #(other merge: #{"author_name" => "Ann", "author_email" => "ann@example.com"}),
+        "is by ann, not by GitLab Duo"
+      },
+      {
+        fine,
+        #(other, other merge: #{"id" => "b" repeat: 40, "author_name" => "Eve"}),
+        "its commits have 2 authors"
+      },
+      {fine at: "source_branch" put: "main", #(other), "'main' is not a branch for a task"},
+      {fine at: "source_branch" put: "duo/../main", #(other), "is not a branch for a task"}
+    )
+      do: [:each |
+        {pull, commits, why} := each
+        self.duo set: #pull to: pull
+        self.duo set: #commits to: commits
+        self within: [:here |
+          {fx, id} := here planned
+          here awaitHeld: why in: fx of: id
+          fx close
+        ]
+      ]
+
+  testLinksToOtherProjectsAndSeveralMergeRequests =>
+    self flowEnds
+    #(
+      {#(DuoSite link: 7 in: "evil/app"), "a merge request in another project"},
+      {
+        #(DuoSite link: 7 in: "acme/app", DuoSite link: 8 in: "acme/app"),
+        "the session has made 2 merge requests"
+      }
+    )
+      do: [:each |
+        {links, why} := each
+        self.duo set: #links to: links
+        self within: [:here |
+          {fx, id} := here planned
+          here awaitHeld: why in: fx of: id
+          fx close
+        ]
+      ]
+
+  testOnlyAnApprovedPlanGoesToGitLab =>
+    self within: [:here |
+      {fx, id} := here planned: "go ahead, but use three"
+      here awaitHeld: "GitLab Duo only gets a plan that a person has approved" in: fx of: id
+      self assert: here duo goals equals: #()
+    ]
+
+  /// The flow could push there itself.
+  testNothingStartsIfADeveloperMayPushToTheDefaultBranch =>
+    self.duo set: #main to: #{"protected" => false}
+    self within: [:here |
+      {fx, id} := here planned
+      here awaitHeld: "main is not protected, and so may GitLab Duo" in: fx of: id
+      self assert: here duo goals equals: #()
+    ]
+
+  testAPlanWithASecretIsNotSent =>
+    here := self withPlanScript: "true"
+    here within: [:one |
+      System setEnv: "FACTORY_TEST_DUO_KEY" value: GitLabServer token
+      fx := one start
+      id := fx start: "Do it"
+      fx until: [(fx phaseOf: id) =:= #gate]
+      // The key is a part of the plan's own words now.
+      System setEnv: "FACTORY_TEST_PULL_TOKEN" value: "Change a.txt"
+      one answer: "approved" in: fx of: id
+      one awaitHeld: "GitLab has started no session of GitLab Duo" in: fx of: id
+      self assert: one duo goals equals: #()
+    ]
+
+  /// Its number is waited for, so that the person hears which session to cancel.
+  testACancelDuringTheStartWaitsForTheNumber =>
+    here := self withStartMs: 600
+    here within: [:one |
+      {fx, id} := one planned
+      fx until: [(one of: #DuoAsked in: fx of: id) size =:= 1]
+      Timer sleep: 100
+      fx dispatcher cancel: id
+      fx awaitClosed: id
+      self
+        assert: ((fx kinds: id) drop: (fx kinds: id) size - 3)
+        equals: #(#DuoAsked, #DuoStarted, #TaskCancelled)
+    ]
+
+  testAChangedPipelineNeedsThePermission =>
+    sha := self
+      sh: "rm -rf flow && git clone --quiet app.git flow && cd flow && git checkout --quiet -b duo/x && mkdir -p .github/workflows && echo 'on: push' > .github/workflows/x.yml && git add -A && GIT_AUTHOR_NAME='GitLab Duo' GIT_AUTHOR_EMAIL=duo@noreply.example.com GIT_COMMITTER_NAME=Ann GIT_COMMITTER_EMAIL=ann@example.com git commit --quiet -m 'Do it' && git push --quiet origin duo/x && git rev-parse HEAD"
+      in: self.site
+    self.duo ends: "duo/x" at: sha
+    self within: [:here |
+      {fx, id} := here planned
+      here awaitHeld: "does not allow" in: fx of: id
+    ]
+
+  testCommitsOfTheTaskThatTheFlowLacksAreNotLost =>
+    self flowEnds
+    here := self withPlanScript: "echo x > x.txt && git add -A && {self git} commit --quiet -m Own"
+    here within: [:one |
+      {fx, id} := one planned
+      one awaitHeld: "the task's working copy has commits that" in: fx of: id
+    ]
+
+  /// This version can't send anything back, and must not start a second merge request.
+  testWorkThatGoesBackNeedsAPerson =>
+    self.book set: #script to: #(#(self failed: "ci"))
+    self flowEnds
+    self within: [:here |
+      {fx, id} := here planned
+      here awaitHeld: "this version of Willow can't send it anything" in: fx of: id
+      self assert: here duo goals size equals: 1
+    ]
+
+  /// With everything else in order a person is asked, since the code was pushed before any check.
+  testItsMergeAlwaysNeedsAYes =>
+    self flowEnds
+    self.book set: #script to: #(#(self passed: "ci"))
+    self within: [:here |
+      {fx, id} := here planned
+      fx awaitClosed: id
+      made := (BlueprintCodec decode: ((fx journal events: id) first data at: "blueprint")) unwrap
+      walk := (fx journal events: id)
+        inject: (BlueprintWalk new: #{#blueprint => made, #request => "Do it"})
+        into: [:acc :e | acc applying: e]
+      pull := walk pull pulls last
+      self
+        assert: {pull branch, pull session, pull isDraft}
+        equals: {"duo/feature/a-txt", 7001, false}
+      self
+        assert: (walk mergeTrust: pull) why
+        equals: "GitLab Duo wrote the code and pushed it before any check"
+    ]
+
+  ann -> Asker => Asker name: "ann" through: "a test"
+
+  /// Who only wanted to give it more time has not agreed to pay for another one.
+  testMoreTimeIsNoYesToANewSession =>
+    here := self withRoundMs: 300
+    here within: [:one |
+      {fx, id} := one planned
+      one awaitHeld: "GitLab Duo has not finished within" in: fx of: id
+      one duo set: #status to: "FAILED"
+      fx dispatcher retry: id
+      one awaitHeld: "the session has failed" in: fx of: id
+      self assert: one duo goals size equals: 1
+      fx dispatcher retry: id
+      fx until: [one duo goals size =:= 2]
+    ]
+
+  /// The hold that says it was never shown.
+  testARetryOfSomethingElseIsNoYesToANewSession =>
+    self.duo set: #answer to: {502, "<html>"}
+    self within: [:here |
+      {fx, id} := here planned
+      here awaitHeld: "it isn't known" in: fx of: id
+      here duo set: #answer to: nil
+      fx die
+      path := (Journal pathIn: fx settings journalDir task: id) ++ ".corrupt"
+      File writeAll: path contents: "rubbish\n"
+      again := (here withFx: fx) revived
+      here awaitHeld: "could not be read" in: again of: id
+      File deleteAll: path
+      again dispatcher retry: id
+      here awaitHeld: "it isn't known whether GitLab Duo has begun" in: again of: id
+      self assert: here duo goals size equals: 1
+    ]
+
+  testGoingBackSaysThatTheEarlierSessionMayStillRun =>
+    here := self withRoundMs: 300
+    here within: [:one |
+      {fx, id} := one planned
+      one awaitHeld: "GitLab Duo has not finished within" in: fx of: id
+      fx dispatcher goBack: id to: "build" because: "Again." by: self ann
+      one awaitHeld: "may still be at work on it from before: http" in: fx of: id
+      self assert: one duo goals size equals: 1
+      fx dispatcher retry: id
+      fx until: [(one of: #DuoStarted in: fx of: id) size =:= 2]
+      fx dispatcher cancel: id
+      fx awaitClosed: id
+      reason := (one of: #TaskCancelled in: fx of: id) last data at: "reason"
+      self assert: (reason includesSubstring: "agent-sessions/7001")
+      self assert: (reason includesSubstring: "agent-sessions/7002")
+    ]
+
+  /// GitLab's clear no ends the cancel at once, and nobody has to look for a session.
+  testACancelDuringAStartThatIsRefused =>
+    self.duo set: #answer to: {403, #{"message" => "no credits"}}
+    here := self withStartMs: 600
+    here within: [:one |
+      {fx, id} := one planned
+      fx until: [(one of: #DuoAsked in: fx of: id) size =:= 1]
+      Timer sleep: 100
+      fx dispatcher cancel: id
+      fx awaitClosed: id
+      reason := (one of: #TaskCancelled in: fx of: id) last data at: "reason"
+      self deny: (reason includesSubstring: "GitLab Duo")
+    ]

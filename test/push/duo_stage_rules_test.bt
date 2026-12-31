@@ -1,0 +1,119 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a definition needs in which GitLab Duo writes the code.
+TestCase subclass: DuoStageRulesTest
+  field: root = nil
+
+  setUp =>
+    self.root := FactoryTreeFixture
+      create: (File absolutePath: "target/bt-test-tmp/duo-rules-" ++ (Uuid v4) asString) unwrap
+    #({"coder", "claude-code"}, {"publisher", PushStep harness}) do: [:pair |
+      {name, harness} := pair
+      TaskFixture write: harness of: name in: self.root
+    ]
+    FactoryTreeFixture
+      write: self.root
+      file: "workers/duo/worker.md"
+      text: (FactoryTreeFixture lines: #(
+        "---",
+        "description: d",
+        "harness:",
+        "  type: {DuoStep harness}",
+        "requiredRepos:",
+        "  - owner: acme",
+        "    name: app",
+        "---",
+        "Writes."
+      )
+      )
+    self
+
+  tearDown =>
+    File deleteAll: self.root
+    self
+
+  /// `more` are further lines of the stage, `check` is what the stage after it does, and `others`
+  /// are further stages.
+  factory: more check: check others: others =>
+    lines := #(
+      "blueprint:", "  worker: foreman", "  start: \{to: build}", "  stages:", "    build:",
+      "      worker: duo", "      prompt: Write it."
+    ) ++ more
+      ++ #(
+        "    look:",
+        "      worker: foreman",
+        "      prompt: Look at it.",
+        "      to: end",
+        "      x-willow: \{exitChecks: [\{{check}}]}"
+      ) ++ others
+    FactoryTreeFixture
+      write: self.root
+      file: "factory.yaml"
+      text: TaskFixture factoryYaml ++ (FactoryTreeFixture lines: lines)
+    tree := FactoryLoader read: self.root
+    {(FactoryResolver resolve: tree) unwrap, FactoryCheck blueprintIn: tree}
+
+  problems: more check: check others: others =>
+    {factory, written} := self factory: more check: check others: others
+    DuoStageRules problemsIn: factory at: written
+
+  testWhatItsStageMayHave =>
+    fine := #("      to: look")
+    self assert: (self problems: fine check: "waitFor: pipeline" others: #()) equals: #()
+    other := [:worker |
+      #("    more:", "      worker: {worker}", "      prompt: x", "      to: end")
+    ]
+    #(
+      {fine, "run: make", #(), "none after this one does"},
+      {
+        fine add: "      x-willow: \{exitChecks: [\{run: make}]}",
+        "waitFor: pipeline",
+        #(),
+        "does nothing else"
+      },
+      {fine add: "      x-willow: \{approvals: 1}", "waitFor: pipeline", #(), "does nothing else"},
+      {
+        #(
+          "      to:", "        - stage: look", "          when: a", "        - stage: end",
+          "          when: b"
+        ),
+        "waitFor: pipeline",
+        #(),
+        "leads to exactly one stage"
+      },
+      {fine, "waitFor: pipeline", other value: "publisher", "either a stage with the harness"}
+    )
+      do: [:each |
+        {more, check, others, words} := each
+        found := self problems: more check: check others: others
+        self assert: {words, found size} equals: {words, 1}
+        {_, why} := found first
+        self assert: (why includesSubstring: words)
+      ]
+    twice := self problems: fine check: "waitFor: pipeline" others: (other value: "duo")
+    self
+      assert: (twice anySatisfy: [:pair |
+        {_, why} := pair
+        why includesSubstring: "only one stage can have"
+      ]
+      )
+
+  /// Off unless the operator's permissions name it for the repository.
+  testItNeedsThePermission =>
+    {factory, _} := self factory: #("      to: look") check: "waitFor: pipeline" others: #()
+    allowing := [:push | AgentPermissions new withPushes: push]
+    forges := CodeForges with: GitHub new permissions: AgentPermissions new
+    why := [:push |
+      DuoStep problemsIn: factory permissions: (allowing value: push) forges: forges
+        |> collect: [:pair |
+          {_, said} := pair
+          said
+        ]
+    ]
+    #(none) := why value: #{}
+    self assert: (none includesSubstring: "needs the operator's permission: an entry 'acme/app'")
+    #(off) := why value: #{"acme/app" => (PushPermission new: #{#token => "T"})}
+    self assert: (off includesSubstring: "`developerFlow: allow` in the entry 'acme/app'")
+    on := PushPermission new: #{#token => "T", #developerFlow => true}
+    self assert: (why value: #{"acme/app" => on}) equals: #()

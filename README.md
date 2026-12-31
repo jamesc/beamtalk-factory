@@ -2506,8 +2506,8 @@ push:
 5. **`willow check`** says whose key it is, whether that is a person, and whether they may ask in this project.
 
 With `personToken` instead of `requestReviewWith` the key is for all that GitLab does only for a person: these reviews, and later code that GitLab Duo writes. One key is then enough, also for
-several projects, and it may be the `token` of another one. If both are there, `requestReviewWith` asks for the reviews. `developerFlow: allow` is for that code. No stage can use it yet; `willow check` says
-already whether the key and the project are fit for it.
+several projects, and it may be the `token` of another one. If both are there, `requestReviewWith` asks for the reviews. `developerFlow: allow` is for that code, see
+[GitLab Duo writes the code](docs/definition.md#gitlab-duo-writes-the-code); `willow check` says whether the key and the project are fit for it.
 
 - **What it does with it:** it asks GitLab whose key it is, and writes the comment `/request_review @GitLabDuo` on the task's merge request, once the pipeline of a commit has passed. The comment
   carries your name. For each commit it asks at most twice, and not while a review is under way or if one of the commit is there.
@@ -2515,6 +2515,17 @@ already whether the key and the project are fit for it.
 - **A fine-grained token** can do less: it has only [the rights that you give it](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens/), in the projects that you choose. By
   [GitLab's list](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_rest/) these requests need *Work Item: Create* for the comment and *User: Read*, and `willow check` also *Personal Access Token: Read* and
   *Member: Read*. The list doesn't say whether the command in the comment needs more, and nobody has tried it with Willow yet.
+- **The same fine-grained token for code by GitLab Duo** needs more. Give it these rights as well, by GitLab's lists for
+  [REST](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_rest/) and [GraphQL](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_graphql/):
+
+  | Where | Rights |
+  |---|---|
+  | your user | *Duo Workflow: Create*, *Read* and *Resume*; *User: Read*; *Personal Access Token: Read* |
+  | the project | *Project: Read*, *Member: Read*, *Branch: Read*, *Merge Request: Read* |
+
+  GitLab doesn't describe how to change the rights of a token that exists. If its page offers no way, make a new one with the old rights and these. *Duo Workflow* can't be limited to one project: with it, sessions can be started
+  wherever your account may. If *Duo Workflow: Read* is missing, GitLab gives no error but shows no session: the session runs and costs credits, and the task needs you. `willow check` can't see whether that right is there, so
+  it lists them all. Nobody has tried this with a fine-grained token yet.
 
 #### A task about a work item on GitLab
 
