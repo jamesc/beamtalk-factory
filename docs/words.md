@@ -133,6 +133,7 @@ check, a result with `returnsFindings`, and `not-pushed`, `declined`, `was-neede
 | Start another one | starts a task though one with the same text is open | `willow start --again` |
 | Dismiss | takes a failed one off the inbox | `willow seen` |
 | Pause after this stage | | `willow stop` |
+| Look now | has the service look at the pull request or its pipeline at once, not at the next time that the page says | |
 | (no button) | ends what runs and pauses at once | `willow stop --now` |
 | Send back to a stage … | | `willow back` |
 | Add an instruction … | | `willow tell` |
@@ -144,7 +145,7 @@ check, a result with `returnsFindings`, and `not-pushed`, `declined`, `was-neede
 | Open pull request #7 | shows it on GitHub | |
 | Merge #7 on GitHub | leads there, and you merge it. *Approve and merge #7 on GitHub* if an approval is missing there | |
 | Merge #7 | is your yes, and Willow merges. *Agree to merge #7* if other people have to say yes too | `willow answer` |
-| Something has to change | opens the field for what has to change, at the question of a merge | `willow answer` |
+| Ask or say what has to change | opens the field at the question of a merge, for a question, for what to wait for and for what has to change | `willow answer` |
 | Don't merge … | the answer of the definition that ends the task without a merge. With several of these, each has its own words | `willow answer` |
 | Yes, send this answer | sends an answer that ends the task, after you were asked once more | `willow answer` |
 | Refresh | loads the page again | |
