@@ -78,6 +78,8 @@ them, so that you find one from the other.
 | result | how a stage ended | `verdict` |
 | answer sent back for its form; *Asked tester to correct the form of the answer* | Willow couldn't read how the stage ended, or a file that the answer names can't be used, so the agent is asked once more. Not *sent back* alone: that is for work | `form` in `RunTurnCompleted` and `ResultChecked`, `unusable` |
 | *to strike*, *to add*, *you decided against the foreman* | what the foreman's check wanted to change about the findings of a reviewer, and what you said to it | `doubted`, `missed`, `against` |
+| not as asked for | the task, the plan or the change is something else than what the issue wants. *Leave it as it is* takes it so | `intent`, `sameIntent` |
+| decided, decision | what a person said while the task was there and that changes what is wanted. It counts more than the issue | `decision` in `intent` |
 | point of the task; *met*, *not met*, *can't tell* | one thing that has to be so when the task is done, and what an agent has seen of it | `points`, `answersPoints` |
 | evidence | what an agent has run or looked at to say so, and what that showed | `evidence` |
 | *nothing has run* | a test that the task changed, and that no exit check and no job has run on the commit that was pushed | `tests` |
@@ -125,7 +127,7 @@ them, so that you find one from the other.
 | Limit reached | it has used its tokens | `held`, with `budget` as `held` |
 | Working on it, in *Details* *Working on build: code*; *In progress* for the group | an agent or a check is running | `running` |
 | Waiting, and why | *Waiting for the pipeline of !41, for 3 min*, *Waiting for Duo's review of !41*, *Waiting for 1 approval on GitLab*, *Waiting for a free place: 1 other task runs*, *Waiting for another check*, *Goes on in 3 h: token limit* | `waiting`, `queued` |
-| No new tasks, and why | no task starts by itself, for a reason such as *paused by ann* or *the token limit for all tasks is reached*. Open tasks continue, and a person can start one anyway | `newTasks` |
+| No new tasks, and why | no task starts by itself, for a reason such as *paused by ann*, *the token limit for all tasks is reached*, *3 tasks in a row failed or got stuck* or *5 tasks need you*. Open tasks continue, and a person can start one anyway | `newTasks` |
 | No status | the service doesn't answer for it | `silent` |
 | Being cancelled | | `cancelling` |
 | Done, Failed, Cancelled; *Finished* for the group | it is over. *Merged* in place of *Done* on Home if the service saw its pull request merged | `completed`, `failed`, `cancelled` |
