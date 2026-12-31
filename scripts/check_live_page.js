@@ -58,8 +58,9 @@ const picture = async (page, what) => { if (pictures) await page.screenshot({ pa
   const long = page.locator(".history details").first();
   await box.locator("summary").click();
   await long.locator("summary").click();
-  await page.evaluate(() => { window.mark = 1; scrollTo(0, 300); });
+  // When the log comes, the browser moves the page along so that what is below it stays in its place.
   await page.waitForSelector("#log li");
+  await page.evaluate(() => { window.mark = 1; scrollTo(0, 300); });
   const before = await now(page);
   await page.waitForTimeout(3500);
   check("it changes by itself", (await now(page)) !== before);
