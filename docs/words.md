@@ -133,6 +133,7 @@ check, a result with `returnsFindings`, and `not-pushed`, `declined`, `was-neede
 | Start another one | starts a task though one with the same text is open | `willow start --again` |
 | Dismiss | takes a failed one off the inbox | `willow seen` |
 | Pause after this stage | | `willow stop` |
+| Look now | has the service look at the pull request or its pipeline at once, not at the next time that the page says | |
 | (no button) | ends what runs and pauses at once | `willow stop --now` |
 | Send back to a stage … | | `willow back` |
 | Add an instruction … | | `willow tell` |
