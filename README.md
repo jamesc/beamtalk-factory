@@ -320,6 +320,7 @@ is still starting waits for it, up to 10 seconds:
 ```bash
 beamtalk run --connect Main main: -- start "Fix the login page"   # prints the task's id and definition
 beamtalk run --connect Main main: -- start "Use it in the CLI" --after 12,13
+beamtalk run --connect Main main: -- start "Mend the build" --anyway   # also while no new task starts
 beamtalk run --connect Main main: -- status
 beamtalk run --connect Main main: -- cancel <task>
 beamtalk run --connect Main main: -- retry <task>
@@ -1038,7 +1039,7 @@ up, and ends when there are some again.
   Of several runs of a schedule that were due, one starts.
 - **What continues:** every open task, and a mission's tasks at work.
 - **You can still start one.** `willow start` says why no new task starts and asks whether to start this one; without a terminal it needs
-  `--anyway`. The form on the page has the button *Start it anyway*. `willow automation run`, and *Start as a new task* at a failed one,
+  `--anyway`, as does `Main main: -- start`. From a program `FactoryService start:` raises `resource_error`, and `begin:after:anyway:` can start it. The form on the page has the button *Start it anyway*. `willow automation run`, and *Start as a new task* at a failed one,
   start at once.
 - **Where you see it:** `willow status` has a line `no new tasks` with each reason and what ends it. Your own pause is on Home and no message
   is sent for it. Tokens that are used up are in the inbox, and so on [your phone](#messages-to-your-phone).
