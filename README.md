@@ -1136,7 +1136,8 @@ service runs itself once the stage's agent is done:
       to: end
       x-willow:
         exitChecks:
-          - run: just ci
+          - name: All tests   # what you read in place of the command; may be left out
+            run: just ci
             in: my-app      # the repository; may be left out if the task has only one
             timeout: 30m    # 60m if left out
 ```
@@ -1149,8 +1150,8 @@ After 3 failures in a row, each on a new commit, the task stops and needs you, a
 ```text
 01a2b43f-e36a-7412-85dd-1f77bc2d56aa  (4)  needs you  stage build  try 1
     why this stage: start -> build: there is no other way
-    check: `just ci` in my-app failed with exit status 2, failure 3 of 3
-    reason: the exit check `just ci` in my-app failed 3 times in a row at stage 'build', the last time with exit status 2
+    check: All tests failed with exit status 2, failure 3 of 3
+    reason: the exit check All tests failed 3 times in a row at stage 'build', the last time with exit status 2
     to do: see on the task's page what the check printed. If the machine is the cause, such as a tool that is missing, fix that first, as the agent can't. If the work is, fix it in the task's working copy or leave it to the agent, which gets 2 more tries. Then try again, which runs the checks again first, or cancel the task
 ```
 
