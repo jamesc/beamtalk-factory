@@ -62,6 +62,10 @@ check-mcp-servers: build
 check-duo-trial:
     python3 scripts/check_duo_trial.py
 
+# Test the script that reads what a host does with merges, with a stand-in for the host
+check-merge-settings:
+    python3 scripts/check_merge_settings.py
+
 # See that live pages work in a real browser. Needs Playwright
 check-live:
     cd live/example && beamtalk build && node browser.js
