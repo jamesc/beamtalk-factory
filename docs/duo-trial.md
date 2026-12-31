@@ -40,7 +40,7 @@ The script can't cancel a session. After 45 minutes it stops waiting and says wh
 
 ## Afterwards
 
-- **To paste back:** the lines between *from here* and *to here*. They name no project, person, branch or key.
+- **To paste back:** the lines between *from here* and *to here*. They name no project, person, branch or key. Of the messages in the session they have only how many there are and of which kinds.
 - **To clean up:** the list at the end, which is only for you. Revoke a token that you made only for this.
 
 The script never merges, approves or deletes anything.

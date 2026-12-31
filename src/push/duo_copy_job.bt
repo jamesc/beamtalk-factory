@@ -1,0 +1,124 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// DuoCopyJob — copies a session of GitLab Duo into the task, in a process of its own: it is shown
+/// as the session of any other agent, and stays when GitLab has deleted its own 30 days after the
+/// last activity.
+///
+/// Its task doesn't wait for it and doesn't hear how it went. A copy that is there stays until all
+/// of a newer one has been read. If GitLab gives none, or the service stops before that, there is
+/// no copy, and the page of the session says so.
+///
+/// No token gets into this actor's state or a message.
+typed Actor subclass: DuoCopyJob
+
+  /// How often GitLab is asked for a further part at most.
+  class mostParts -> Integer => 400
+
+  class beginning -> String =>
+    "The beginning is missing here: the session is longer than the limit for one session or for one task."
+
+  /// Whether the round of a session is over with what `DuoJob look:at:` has answered.
+  class isOver: answer :: Result(Dynamic, Exception) -> Boolean =>
+    answer match: [
+      Result ok: {#done, _} -> true;
+      Result ok: {#asks, _} -> true;
+      Result ok: {#ended, _} -> true;
+      Result ok: {#held, _, _} -> true;
+      Result ok: {#others, _, _} -> true;
+      _ -> false
+    ]
+
+  /// The name of the session among those of a task, as that of a run.
+  class nameOf: number :: Integer -> String => "gitlab-duo/{number}"
+
+  /// Copies the session `number` to `log`, if the task with the journal `journal` is still there.
+  /// After each of `waits` it tries again if GitLab can't be reached.
+  copy: step :: DuoStep
+      at: number :: Integer
+      to: log :: SessionLog
+      journal: journal :: String
+      waits: waits :: List(Integer) -> Nil =>
+    left := waits
+    isOpen := true
+    [isOpen] whileTrue: [
+      done := [self try: step at: number to: log journal: journal]
+        on: Error
+        do: [:e | Result error: e]
+      done match: [
+        Result error: e -> [
+          mayPass := e kind =:= #resource_error and: [left isNotEmpty]
+          mayPass
+            ifTrue: [
+              Timer sleep: left first
+              left := left rest
+            ]
+            ifFalse: [
+              isOpen := false
+              Logger warning: "the session {number} of GitLab Duo could not be copied into task {log task}: {DuoJob short: (e hint ifNil: [e message])}"
+            ]
+        ] value;
+        _ -> isOpen := false
+      ]
+    ]
+    self stop
+    nil
+
+  try: step :: DuoStep
+      at: number :: Integer
+      to: log :: SessionLog
+      journal: journal :: String -> Result(Nil, Exception) =>
+    key := (SecretResolver resolve: step key) unwrap
+    // Not each project has the other one.
+    token := (SecretResolver resolve: step push permission token) valueOr: key
+    flows := (step flowsWith: key) ifNil: [^Result ok: nil]
+    texts := DuoLog mask: (step push maskWith: token and: #{step key => key})
+    (self linesOf: number by: flows with: texts room: log room) match: [
+      Result error: e -> Result error: e;
+      Result ok: lines -> [
+        // Else there would be a copy of a task that was deleted in the meantime.
+        (lines isNotEmpty and: [File exists: journal]) ifTrue: [log replace: lines]
+        Result ok: nil
+      ] value
+    ]
+
+  /// The lines of the file. The newest part is read first, and if there is no `room` for all of it,
+  /// the oldest is left out.
+  linesOf: number :: Integer
+      by: flows :: DuoFlows
+      with: texts :: DuoLog
+      room: room :: Integer -> Result(List(String), Exception) =>
+    kept := #()
+    // For the note.
+    left := room - 1000
+    count := 0
+    parts := 0
+    before :: String | Nil := nil
+    isOpen := true
+    isCut := false
+    [isOpen] whileTrue: [
+      (flows messagesOf: number before: before) match: [
+        Result error: e -> ^Result error: e;
+        Result ok: {messages :: List, next :: String} -> [
+          part := texts entriesOf: messages after: count
+          count := count + messages size
+          parts := parts + 1
+          part reversed do: [:entry :: SessionEntry |
+            isCut ifFalse: [
+              line := entry line
+              left := left - (line bitSize div: 8) - 1
+              left < 0 ifTrue: [isCut := true] ifFalse: [kept := kept add: line]
+            ]
+          ]
+          isOpen := next isNotEmpty and: [isCut not]
+          (isOpen and: [parts >= DuoCopyJob mostParts]) ifTrue: [
+            isCut := true
+            isOpen := false
+          ]
+          before := next
+        ] value;
+        _ -> isOpen := false
+      ]
+    ]
+    gap := SessionEntry new: #{#kind => #gap, #text => DuoCopyJob beginning}
+    Result ok: (isCut ifTrue: [#(gap line)] ifFalse: [#()]) ++ kept reversed

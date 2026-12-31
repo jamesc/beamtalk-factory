@@ -95,6 +95,18 @@ class StandIn:
                 added = self.commit("c2")
                 self.commits = [added] if self.rewrites else [added, *self.commits]
             return self.resume
+        if path == "/api/graphql" and "messages(" in body["query"]:
+            if self.strict:
+                return 200, {"errors": [{"message": "Field 'messages' doesn't exist"}]}
+            # Two parts, the newest first.
+            is_first = body["variables"]["before"] is None
+            info = json.dumps({"name": "run_secret", "args": {"command": TOKEN}, "tool_response": "secret answer"})
+            new = [{"messageType": "tool", "status": "success", "content": "secret step", "toolInfo": info,
+                    "timestamp": "2026-12-31T08:00:00+00:00"},
+                   {"messageType": "secret kind", "status": None, "content": "secret", "toolInfo": "null", "timestamp": None}]
+            old = [{"messageType": "user", "status": None, "content": self.goal, "toolInfo": "null", "timestamp": None}]
+            page = {"pageInfo": {"hasPreviousPage": is_first, "startCursor": "Mg"}, "nodes": new if is_first else old}
+            return 200, {"data": {"duoWorkflowWorkflows": {"nodes": [{"latestCheckpoint": {"messages": page}}]}}}
         if path == "/api/graphql":
             if self.strict and "failureCategory" in body["query"]:
                 return 200, {"errors": [{"message": "Field 'failureCategory' doesn't exist"}]}
@@ -187,7 +199,7 @@ class GuardTest(unittest.TestCase):
         asked = {"query": trial.SESSIONS % "", "variables": {}}
         client = trial.GitLab("https://gitlab.example", TOKEN)
         for good in (("GET", "/api/v4/user", None), ("POST", flows, {}), ("POST", flows + "/7/resume", {}),
-                     ("POST", "/api/graphql", asked)):
+                     ("POST", "/api/graphql", asked), ("POST", "/api/graphql", {"query": trial.MESSAGES})):
             self.assertTrue(client.may_send(*good), good)
         branches, merge = "/api/v4/projects/5/repository/branches", "/api/v4/projects/5/merge_requests/0/merge"
         bad = [("PUT", "/api/v4/projects/5/merge_requests/3/merge", {}), ("DELETE", "/api/v4/projects/5", None),
@@ -235,6 +247,11 @@ class TrialTest(unittest.TestCase):
             "the token belongs to a person",
             "can do all that its owner can",
             "the flow can be started over REST",
+            "messages of the session: 3, read in 2 parts",
+            "their kinds: (something else) 1, tool 1, user 1",
+            "how the steps ended: success 1",
+            "messages about a tool: 1, with its name 1, with what it was given 1, with its answer 1",
+            "messages with a time that can be read: 1",
             "it is in the name of the token's owner: yes",
             ": idle",
             "its author is another account, with duo in its name, its committer is the merge request's author",
@@ -471,6 +488,7 @@ class TrialTest(unittest.TestCase):
             code, out, pasted = self.run_script(gitlab)
         self.assertEqual(code, 0, out)
         self.assertNotIn("problem:", pasted)
+        self.assertIn("so Willow would have no copy", pasted)
 
     def test_which_merge_request(self):
         with StandIn() as gitlab:

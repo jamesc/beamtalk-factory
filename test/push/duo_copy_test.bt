@@ -1,0 +1,128 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// Whole tasks whose session of GitLab Duo is copied; see `DuoTaskCase` and `DuoCopyJob`.
+DuoTaskCase subclass: DuoCopyTest
+
+  class says: texts =>
+    texts collect: [:text | #{"messageType" => "agent", "content" => text}]
+
+  logOf: id in: fx =>
+    SessionLog run: (DuoCopyJob nameOf: 7001) task: id in: fx settings data
+
+  textsOf: id in: fx =>
+    ((self logOf: id in: fx) entries ifNil: [#()]) collect: [:e | e text]
+
+  /// A copy after each round, over all parts that GitLab gives, and no key in it.
+  testEachRoundIsCopied =>
+    self.book set: #script to: #(#(self passed: "ci"))
+    self within: [:here |
+      here duo set: #messages to: (self class says: #("a", "b", "c {GitLabServer token}", "d", "e"))
+      {fx, id} := here planned
+      fx until: [(self of: #DuoStarted in: fx of: id) size =:= 1]
+      self assert: (self logOf: id in: fx) isThere equals: false
+      here flowEnds
+      fx until: [(self textsOf: id in: fx) size =:= 5]
+      #(first, _, third, _, last) := self textsOf: id in: fx
+      self assert: {first, last} equals: {"a", "e"}
+      self deny: (third includesSubstring: GitLabServer token)
+      fx awaitClosed: id
+      // Only the service's user reads it.
+      info := (File info: (self logOf: id in: fx) path) unwrap
+      self assert: info type equals: #file
+    ]
+
+  /// The question of a session ends a round, and then the same file gets all of the next one.
+  testTheNextRoundTakesThePlaceOfTheCopy =>
+    self within: [:here |
+      here duo set: #messages to: (self class says: #("a", "Which file?"))
+      here duo set: #said to: "Which file?"
+      here duo set: #status to: "INPUT_REQUIRED"
+      {fx, id} := here planned
+      fx until: [(self textsOf: id in: fx) =:= #("a", "Which file?")]
+      here duo set: #messages to: (self class says: #("a", "Which file?", "Thanks"))
+      open := (fx statusOf: id) gate
+      fx dispatcher
+        answer: id
+        given: (GateAnswer gate: DuoQuestion gate answer: "a.txt" who: "ann" through: "a test")
+        opened: open event
+      fx until: [here duo told size =:= 1]
+      here flowEnds
+      fx until: [(self textsOf: id in: fx) =:= #("a", "Which file?", "Thanks")]
+      names := (File listDirectory: (self logOf: id in: fx) directory) unwrap
+      self assert: (names select: [:n | n endsWith: ".tmp"]) equals: #()
+      fx dispatcher cancel: id
+    ]
+
+  /// An older GitLab has no such field. The task doesn't care.
+  testWithoutThemTheTaskGoesOn =>
+    self.book set: #script to: #(#(self passed: "ci"))
+    self within: [:here |
+      no := #{"errors" => #(#{"message" => "Field 'messages' doesn't exist"})}
+      here duo set: #messages to: no
+      {fx, id} := here planned
+      fx until: [(self of: #DuoStarted in: fx of: id) size =:= 1]
+      here flowEnds
+      fx awaitClosed: id
+      self assert: (self logOf: id in: fx) isThere equals: false
+      self assert: here duo copies equals: 1
+    ]
+
+  // --- The job alone ---
+
+  /// `block` gets the log, and a block that copies the session to it.
+  copying: messages in: block =>
+    self within: [:here |
+      here duo set: #messages to: messages
+      {fx, id} := here planned
+      fx until: [(self of: #DuoStarted in: fx of: id) size =:= 1]
+      step := (DuoStep of: "duo" in: fx store current task: id settings: fx settings) unwrap
+      copy := [:log :ending |
+        (DuoCopyJob spawn)
+          copy: step
+          at: 7001
+          to: log
+          journal: "{fx settings journalDir}/{id}.jsonl{ending}"
+          waits: #(20)
+      ]
+      block value: here value: (self logOf: id in: fx) value: copy
+      fx dispatcher cancel: id
+    ]
+
+  /// The newest is what counts.
+  testTheOldestIsLeftOutIfItIsTooMuch =>
+    self
+      copying: (self class says: #("a", "b" repeat: 900, "c" repeat: 900))
+      in: [:_ :log :copy |
+        copy value: (log withRunLimit: 2200) value: ""
+        #(gap, last) := log entries
+        self assert: gap text equals: DuoCopyJob beginning
+        self assert: last text equals: ("c" repeat: 900)
+      ]
+
+  /// An answer that fails later must not cost the copy that is there.
+  testACopyStaysIfTheNextOneFails =>
+    self
+      copying: (self class says: #("a"))
+      in: [:here :log :copy |
+        copy value: log value: ""
+        self assert: (log entries collect: [:e | e text]) equals: #("a")
+        here duo set: #messages to: {502, "no"}
+        before := here duo copies
+        copy value: log value: ""
+        // It has tried once more.
+        self assert: here duo copies equals: before + 2
+        self assert: log entries size equals: 1
+        here duo set: #messages to: #()
+        copy value: log value: ""
+        self assert: log entries size equals: 1
+      ]
+
+  /// The files of a task that was deleted don't come back.
+  testNoCopyOfATaskThatIsGone =>
+    self
+      copying: (self class says: #("a"))
+      in: [:_ :log :copy |
+        copy value: log value: ".gone"
+        self assert: log isThere equals: false
+      ]

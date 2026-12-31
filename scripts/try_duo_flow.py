@@ -53,6 +53,13 @@ LOOKS_LIKE_KEY = re.compile(
 SESSIONS = """query($id: AiDuoWorkflowsWorkflowID!) { duoWorkflowWorkflows(workflowId: $id) { nodes {
   status goal %s
   mergeRequestLinks { nodes { linkType mergeRequest { iid webUrl } } } } } }"""
+# What Willow copies of a session. The words are from GitLab's source of December 2026.
+MESSAGES = """query($id: AiDuoWorkflowsWorkflowID!, $before: String) { duoWorkflowWorkflows(workflowId: $id) { nodes {
+  latestCheckpoint { messages(last: 50, before: $before) { pageInfo { hasPreviousPage startCursor }
+  nodes { messageType status content toolInfo timestamp } } } } } }"""
+KINDS = ("agent", "user", "tool", "request", "system", "workflow_end")
+ENDINGS = ("pending", "success", "failure", "timed_out", "cancelled")
+MOST_PARTS = 400
 
 
 class Stop(Exception):
@@ -198,7 +205,7 @@ class GitLab:
         if method == "GET":
             return body is None
         if method == "POST" and path == "/api/graphql":
-            return body.get("query") in (SESSIONS % "failureCategory", SESSIONS % "")
+            return body.get("query") in (SESSIONS % "failureCategory", SESSIONS % "", MESSAGES)
         if method == "POST" and self.WRITES.fullmatch(path):
             return True
         return self.probes and any(method == m and p.fullmatch(path) for m, p in self.PROBES)
@@ -270,6 +277,26 @@ class GitLab:
         nodes = dig(answer.json, "data", "duoWorkflowWorkflows", "nodes")
         found = nodes[0] if isinstance(nodes, list) and nodes else None
         return found if isinstance(found, dict) and isinstance(found.get("status"), str) else None
+
+    def messages(self, number):
+        """`(messages, parts)` with all that a session has, or nil in the place of the messages if GitLab doesn't give them."""
+        found, before = [], None
+        for part in range(1, MOST_PARTS + 1):
+            asked = {"query": MESSAGES, "variables": {
+                "id": f"gid://gitlab/Ai::DuoWorkflows::Workflow/{number}", "before": before}}
+            answer = self.send("POST", "/api/graphql", asked)
+            if answer.status != 200:
+                raise NoAnswer(answer.reason, passes=answer.status >= 429)
+            nodes = dig(answer.json, "data", "duoWorkflowWorkflows", "nodes")
+            page = dig(nodes[0] if isinstance(nodes, list) and nodes else None, "latestCheckpoint", "messages")
+            new = dicts(dig(page, "nodes"))
+            if answer.fields.get("errors") or new is None:
+                return None, part
+            found = new + found
+            before = dig(page, "pageInfo", "startCursor")
+            if dig(page, "pageInfo", "hasPreviousPage") is not True or not before:
+                break
+        return found, part
 
 
 def dig(value, *names):
@@ -553,10 +580,44 @@ class Trial:
                         report.running = None
                     else:
                         self.may_run("waits for an answer" if status in WAITING else "is paused")
+                    self.count_messages(number, client)
                     return found
             if time.monotonic() - begin > self.options.minutes * 60:
                 report.problem(f"not done after {self.options.minutes:g} minutes. The script stops waiting")
                 return None
+
+    def count_messages(self, number, client):
+        """How many messages the session has and of which kinds. What they say is never printed."""
+        report = self.report
+        try:
+            found, parts = client.messages(number)
+        except NoAnswer as error:
+            report.note(f"the messages of the session can't be read ({error}), so Willow would have no copy")
+            return
+        if found is None:
+            report.note("GitLab doesn't give the messages of the session to this key, so Willow would have no copy")
+            return
+
+        def counted(words):
+            return ", ".join(f"{w} {words.count(w)}" for w in sorted(set(words))) or "none"
+
+        report.ok(f"messages of the session: {len(found)}, read in {parts} parts" if parts > 1 else
+                  f"messages of the session: {len(found)}, read at once")
+        report.note(f"their kinds: {counted([word(m.get('messageType'), KINDS) for m in found])}")
+        report.note(f"how the steps ended: {counted([word(m['status'], ENDINGS) for m in found if m.get('status')])}")
+        tools = []
+        for message in found:
+            try:
+                info = json.loads(message.get("toolInfo") or "null")
+            except (TypeError, ValueError, RecursionError):
+                info = None
+            if isinstance(info, dict):
+                tools.append(info)
+        has = [sum(isinstance(t.get("name"), str) for t in tools), sum(isinstance(t.get("args"), dict) for t in tools),
+               sum(bool(t.get("tool_response")) for t in tools)]
+        report.note(f"messages about a tool: {len(tools)}, with its name {has[0]}, with what it was given {has[1]}, with its answer {has[2]}")
+        times = sum(bool(re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", str(m.get("timestamp")))) for m in found)
+        report.note(f"messages with a time that can be read: {times}")
 
     @staticmethod
     def made(found):
