@@ -46,12 +46,16 @@ typed Actor subclass: ResultLook
     self stop
     {#none}
 
-  lookAt: step :: ResultStep -> Tuple =>
+  lookAt: given :: ResultStep -> Tuple =>
+    step := given
     key := (LocalRunner new: #{#root => step spec root}) workspaceKey: step spec workspaceKey
     ready := (LocalRunner new: #{#root => step spec absoluteRoot}) readyMarker: key
     ((File isDirectory: step workspace) and: [File exists: ready])
       ifFalse: [self no: "the task's workspace {step workspace} is gone"]
-    claim := step claim
+    files := WorkspacePaths of: step workspace
+    paths := files shortOf: step claim claim namedPaths
+    claim := step claim withClaim: (step claim claim naming: paths)
+    step := step withClaim: claim
     kind := claim gives
     issue := self issueOf: step
     found := claim claim isStuck
@@ -59,21 +63,24 @@ typed Actor subclass: ResultLook
       ifFalse: [
         kind matchExhaustive: [
           #task -> self lookAtTask: step;
-          #plan -> {self planProblems: step, ResultEvidence new};
+          #plan -> self lookAtPlan: claim claim in: files;
           #commits -> self lookAtCommits: step;
-          #findings -> self lookAtFindings: step;
+          #findings -> self lookAtFindings: step in: files;
           #text -> {#(), ResultEvidence new}
         ]
       ]
     {problems, evidence} := found
-    all := (self strayProblems: step) ++ problems
+    stray := self strayProblems: step
+    all := stray ++ problems
     all isEmpty ifFalse: [
+      form := stray isEmpty ifTrue: [evidence misnamed join: " and "] ifFalse: [""]
       ^{
         #wrong,
         (CheckedResult back: (step mask mask: (all join: "\n"))) withCommits: evidence commits
+          |> withForm: form
       }
     ]
-    whole := issue with: evidence
+    whole := (issue with: evidence) withPaths: paths
     mask := step mask
     {
       #right,
@@ -361,29 +368,24 @@ typed Actor subclass: ResultLook
   // --- A plan ---
 
   /// In any of the clones, as a plan names files as they are in the repository.
-  planProblems: step :: ResultStep -> List(String) =>
-    claim := step claim claim
-    clones := self clonesIn: step
-    missing := claim change reject: [:path :: String | self has: path in: clones of: step]
-    there := claim added select: [:path :: String | self has: path in: clones of: step]
-    (missing collect: [:p :: String | "The plan changes `{p}`, but there is no such file."])
-      ++ (there collect: [:p :: String | "The plan adds `{p}`, but there is such a file already."])
-
-  /// The directories in the workspace, and the workspace itself, for a path that begins with the
-  /// name of a clone.
-  clonesIn: step :: ResultStep -> List(String) =>
-    names := (File listDirectory: step workspace) unwrap
-      reject: [:name :: String | name startsWith: "."]
-    paths := names collect: [:name :: String | "{step workspace}/{name}"]
-    (paths select: [:path :: String | File isDirectory: path]) add: step workspace
-
-  /// Only what lies in the workspace of `step`, wherever links lead: an agent can make some, and
-  /// is not to learn either what else is on this machine.
-  has: path :: String in: places :: List(String) of: step :: ResultStep -> Boolean =>
-    places anySatisfy: [:place :: String |
-      file := "{place}/{path}"
-      (TruePath is: file in: step workspace) and: [File exists: file]
+  lookAtPlan: claim :: StageClaim
+      in: files :: WorkspacePaths -> Tuple(List(String), ResultEvidence) =>
+    outside := (claim change ++ claim added) unique
+      select: [:path :: String | WorkspacePaths isFull: path]
+    missing := claim change
+      reject: [:path :: String | (WorkspacePaths isFull: path) or: [files has: path]]
+    there := claim added
+      select: [:path :: String | (WorkspacePaths isFull: path) not and: [files has: path]]
+    problems := (outside collect: [:p :: String |
+      "The plan names `{p}`, which is not in the task's workspace. Name a file as it is in the repository."
     ]
+    ) ++ (missing collect: [:p :: String | "The plan changes `{p}`, but there is no such file."])
+      ++ (there collect: [:p :: String | "The plan adds `{p}`, but there is such a file already."])
+    onlyNames := outside isNotEmpty and: [missing isEmpty and: [there isEmpty]]
+    {
+      problems,
+      ResultEvidence new withMisnamed: (onlyNames ifTrue: [#("a file's path")] ifFalse: [#()])
+    }
 
   // --- Commits ---
   lookAtCommits: step :: ResultStep -> Tuple(List(String), ResultEvidence) =>
@@ -529,7 +531,8 @@ typed Actor subclass: ResultLook
   // --- Findings ---
 
   /// A reviewer commits nothing, so that there is nothing to push says nothing about its work.
-  lookAtFindings: step :: ResultStep -> Tuple(List(String), ResultEvidence) =>
+  lookAtFindings: step :: ResultStep
+      in: files :: WorkspacePaths -> Tuple(List(String), ResultEvidence) =>
     evidence := ResultEvidence new
     isWhole := true
     step pushes do: [:push :: PushStep |
@@ -544,33 +547,37 @@ typed Actor subclass: ResultLook
       ]
     ]
     isWhole ifFalse: [evidence := evidence withoutFiles]
-    clones := self clonesIn: step
     named := step claim claim findings collect: [:f :: ClaimFinding | f where]
     // One of a file that the work deleted is there too.
     changes := (evidence parts collect: [:p :: EvidencePart | p text]) join: "\n"
-    missing := named select: [:where :: String |
-      path := self fileOf: where
-      path isEmpty not and: [
-        (self has: path in: clones of: step) not
-          and: [(changes includesSubstring: "--- a/{path}\n") not]
-      ]
+    lacks := [:name :: String |
+      path := WorkspacePaths fileOf: name
+      (WorkspacePaths isFull: path)
+        or: [(files has: path) not and: [(changes includesSubstring: "--- a/{path}\n") not]]
     ]
-    problems := missing unique collect: [:where :: String |
-      "`where` is '{where}', but there is no such file. Name a file as it is in the repository, or leave `where` empty if something is missing altogether."
+    missing := named unique
+      select: [:where :: String | where trim isNotEmpty and: [lacks value: where]]
+    problems := missing collect: [:where :: String |
+      why := (WorkspacePaths isFull: where)
+        ifTrue: ["which is not in the task's workspace"]
+        ifFalse: ["but there is no such file"]
+      "`where` is '{where}', {why}. Name a file as it is in the repository, or leave `where` empty if something is missing altogether."
     ]
     // Evidence that isn't there is none. What a command printed only the agent has seen.
     gone := step claim claim answers flatMap: [:a :: PointAnswer |
-      paths := a evidence select: [:e :: PointEvidence | e isPath]
-      lost := paths reject: [:e :: PointEvidence |
-        path := self fileOf: e what
-        (self has: path in: clones of: step) or: [changes includesSubstring: "--- a/{path}\n"]
-      ]
-      lost collect: [:e :: PointEvidence |
-        "The evidence of the point {a number} names the {e kind} '{e what}', but there is no such file in the workspace. Name it as a path from the repository or from the workspace."
-      ]
+      a evidence select: [:e :: PointEvidence | e isPath and: [lacks value: e what]]
+        |> collect: [:e :: PointEvidence | {a number, e}]
     ]
-    {problems ++ gone, evidence}
-
-  /// Without the line, or two of them, at its end.
-  fileOf: where :: String -> String =>
-    where trim replaceAllRegex: "(:[0-9]+([-:,][0-9]+)*|#L[0-9]+(-L?[0-9]+)?)$" with: ""
+    lost := gone collect: [:each :: Tuple(Integer, PointEvidence) |
+      {number, e} := each
+      why := (WorkspacePaths isFull: e what)
+        ifTrue: ["which is not in the task's workspace. Only what is in there counts, named as a path from the repository or from the workspace."]
+        ifFalse: ["but there is no such file in the workspace. Name it as a path from the repository or from the workspace."]
+      "The evidence of the point {number} names the {e kind} '{e what}', {why}"
+    ]
+    subjects := gone collect: [:each :: Tuple(Integer, PointEvidence) |
+      {_, e} := each
+      "a {e kind}'s path"
+    ]
+    misnamed := missing isEmpty ifTrue: [subjects] ifFalse: [subjects add: "a file's path"]
+    {problems ++ lost, evidence withMisnamed: misnamed unique}

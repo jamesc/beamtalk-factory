@@ -76,7 +76,7 @@ them, so that you find one from the other.
 | time in each stage; *checks*, *needed you*, *pull request*, *other waiting* | how long a task was in it by the clock, and how much of that went where; the rest is the agent at work | from the times in the `journal` |
 | pipeline of the main branch, *green* or *not green* | what runs on it after a merge, on GitHub and GitLab | `waitFor: main-pipeline` |
 | result | how a stage ended | `verdict` |
-| answer sent back for its form | Willow couldn't read how the stage ended, so the agent is asked once more | `form` in `RunTurnCompleted`, `unusable` |
+| answer sent back for its form; *Asked tester to correct the form of the answer* | Willow couldn't read how the stage ended, or a file that the answer names can't be used, so the agent is asked once more. Not *sent back* alone: that is for work | `form` in `RunTurnCompleted` and `ResultChecked`, `unusable` |
 | *to strike*, *to add*, *you decided against the foreman* | what the foreman's check wanted to change about the findings of a reviewer, and what you said to it | `doubted`, `missed`, `against` |
 | point of the task; *met*, *not met*, *can't tell* | one thing that has to be so when the task is done, and what an agent has seen of it | `points`, `answersPoints` |
 | evidence | what an agent has run or looked at to say so, and what that showed | `evidence` |

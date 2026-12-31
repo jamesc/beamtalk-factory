@@ -1106,7 +1106,7 @@ version of the definition each task began. The titles of the tasks are at the en
 - **"The answer was always yes"** stands there only if no answer to that question was ever another one. It is a fact and no advice.
 - **How many tasks needed only your approval** stands near the top, by the same count as on Home, and below it why the others needed you or did not get through, the most frequent cause first.
   [The weekly proposal](#weekly-review) aims at that cause.
-- **Answers sent back for their form** are those that Willow couldn't read, such as one without its result. Each costs one more step. It says how many of how many, by stage and agent,
+- **Answers sent back for their form** are those that Willow couldn't read, such as one without its result, or that name a file which can't be used. Each costs one more step. It says how many of how many, by stage and agent,
   and the commonest reason. The foreman's own answers are among them. A task from before this version recorded it only for the foreman, and is named there.
 - **"Changed by the foreman's checks"** has the findings of a reviewer that the foreman wanted to strike or to add, and how many of them were after you agreed, how often it sent work back,
   and how often you decided against it.
