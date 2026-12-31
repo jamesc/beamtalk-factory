@@ -95,6 +95,10 @@ the server
 | First `git clone` | no, the service | it makes it | the login for the clone |
 | Diff, push, pull requests | no, the service | reads it, see [3](#3-files) | the push token |
 
+**Willow's own tools** ([what agents can look up](../README.md#what-agents-can-look-up)) need no network and no key. The agent and the service pass each other files in `workspaces/.desk/<workspace>`.
+The agent's container gets two directories of it: `in` writable, and `out` read-only, both at the path that they have outside. `taken`, next to them, isn't mounted. The image needs `/bin/sh`, `cat`, `date`, `mv` and `sleep`.
+This isn't built, as agents don't run in containers yet.
+
 **What a placeholder is good for:** a program that wants a key finds one, and nothing of worth can leak. It is no lock. Whatever runs in
 the container can use the key's rights at that host as long as the container runs, with or without the placeholder. It can't take the
 key away. See [section 5](#5-keys-and-hosts).

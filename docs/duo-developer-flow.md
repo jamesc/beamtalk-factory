@@ -40,12 +40,16 @@ the code, and if it turns out wrong the task needs you.
       worker: duo                 # workers/duo/worker.md has `harness: {type: factory-duo}`, as the publisher has `factory-push`
       prompt: Do what the approved plan says. Add tests.
       to: verify                  # no publish stage: the flow pushes and opens the merge request
+    verify:                       # the first stage that looks at the code
+      worker: reviewer
+      prompt: Compare the change with the plan.
       x-willow:
-        checkAs: commits
-        timeout: 45m              # for one round
         exitChecks:
           - run: just test
 ```
+
+The stage of the flow has no checks of its own, as a stage that pushes has none today. So a failed check can't start another paid round by itself: it goes to the agent of `verify` first.
+A later stage waits for the merge request, and there Willow marks it as ready.
 
 - **Fits:** writing the code, and fixing it after a review or a failed pipeline, by leading back to `build`.
 - **Doesn't fit:** triage, plan, review, merge; several repositories; GitHub; a project where people you don't trust can write to issues.
@@ -57,7 +61,7 @@ the code, and if it turns out wrong the task needs you.
    refuses the text, the task needs you; Willow never cuts a plan.
 2. **Wait.** It asks for the session's status about every 20 seconds [2]. GitLab's callbacks aren't meant for production yet [3].
 3. **Find the merge request** in the session's own list [2], and check that it is the task's ([Trust](#trust)).
-4. **Check.** It fetches the branch into the task's clone, runs the exit checks and lets the foreman look. Then it marks the merge request as ready. The flow makes it a draft again with each push (trial).
+4. **Take the code.** It fetches the branch into the task's clone. The next stages run the checks, and the foreman looks at their results. The stage that waits for the merge request marks it as ready. The flow makes it a draft again with each push (trial).
 
 | GitLab says | Willow takes it as |
 |---|---|
@@ -74,7 +78,7 @@ experiment [5]. For a longer text Willow starts a new session for the same merge
 **Time limit, pause, cancel.** A program has no documented way to cancel a session; there is only the button on its page [6]. So at the time limit, or when you cancel the task, Willow stops waiting, ignores what is pushed
 later, and says that the flow may still be running, with the link. A pause lets the current round end and starts nothing new.
 
-**Restart of the service.** With the session's number noted, Willow goes on asking. If it stopped before that, it looks for a session with the task's mark. If it finds none, it asks you before it starts another one.
+**Restart of the service.** With the session's number noted, Willow goes on asking. If it stopped before that, nobody knows whether a session began. Then the task needs you: look on GitLab for a session with the task's mark. Willow starts another one only if you say so.
 
 ## Sign-in
 
@@ -140,8 +144,8 @@ also reads issues, comments and code itself, so anyone who can write there can t
 **How Willow knows its own.** Commits have GitLab's service account as author and the person as committer; the merge request is in the person's name [7]. Names in commits can be faked, so all of this has to be true:
 
 - the session that Willow started lists the merge request as *created* by it;
-- project and target branch are the task's, its author is the owner of the person's token, and no other task has it;
-- each new commit has that author and that committer and came while a round was running. The one exception is a commit with which Willow brought the branch up to date with the target branch between two rounds: its journal has that commit's id.
+- project and target branch are the task's, and its author is the owner of the person's token;
+- each new commit has that author and that committer. Willow doesn't go by the time of a commit, as that can be faked as easily. The one exception is a commit with which Willow brought the branch up to date with the target branch between two rounds: its journal has that commit's id.
 
 Otherwise nothing is marked as ready and the task needs you. Somebody who may push to the branch and fakes both names during a round isn't noticed. So **Willow always asks before it merges such a task**.
 

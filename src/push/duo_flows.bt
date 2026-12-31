@@ -22,8 +22,16 @@ typed Value subclass: DuoFlows
   /// GitLab takes no longer message for a session.
   class longestMessage -> Integer => 2000
 
+  /// More are not taken over. GitLab lists that many on one page.
+  class mostCommits -> Integer => 100
+
   /// A key that ends within so many days gets a warning.
   class warnsBefore -> Integer => 14
+
+  /// What a fine-grained token needs, by GitLab's list of rights for REST and GraphQL. Without
+  /// "Duo Workflow: Read" GitLab doesn't refuse to show a session, but shows none.
+  class rights -> String =>
+    "for your user *Duo Workflow: Create, Read, Resume*, *User: Read* and *Personal Access Token: Read*, and for the project *Project: Read*, *Member: Read*, *Branch: Read* and *Merge Request: Read*"
 
   class workflows -> String => "/ai/duo_workflows/workflows"
 
@@ -138,6 +146,55 @@ typed Value subclass: DuoFlows
       _ -> 0
     ]
 
+  /// Whose the token is, by all the names that a commit can have. Only reads.
+  person -> Result(DuoPerson, Exception) =>
+    (self.hub api ask: #get path: "/user" body: "" token: self.token) match: [
+      Result ok: user -> Result ok: (DuoPerson from: user);
+      Result error: e -> Result error: e
+    ]
+
+  /// The merge request `number` of the project, with its commits. Only reads.
+  pullAt: number :: Integer -> Result(DuoPull, Exception) =>
+    Result tryDo: [
+      path := "{self.hub projectAt: self.repository}/merge_requests/{number}"
+      project := self project unwrap
+      mr := (self.hub api ask: #get path: path body: "" token: self.token) unwrap
+      most := DuoFlows mostCommits
+      listed := (self.hub api
+        ask: #get
+        path: "{path}/commits?per_page={most}"
+        body: ""
+        token: self.token
+      ) unwrap
+      nodes := listed match: [
+        list :: List -> list;
+        // Not the same as none.
+        _ -> self.hub api unreadable unwrap
+      ]
+      commits := nodes collect: [:node :: JsonValue | DuoCommit from: node]
+      id := ForgeJson at: #("id") in: project
+      isHere := [:key :: String | (ForgeJson at: #(key) in: mr) =:= id]
+      DuoPull new: #{
+        #url => (ForgeJson text: "web_url" in: mr),
+        #state => (ForgeJson text: "state" in: mr),
+        #author => ((ForgeJson at: #("author", "username") in: mr) match: [
+          login :: String -> login;
+          _ -> ""
+        ]
+        ),
+        #branch => (ForgeJson text: "source_branch" in: mr),
+        #target => (ForgeJson text: "target_branch" in: mr),
+        #commit => (ForgeJson text: "sha" in: mr),
+        #isDraft => (ForgeJson at: #("draft") in: mr) =:= true,
+        #isInside => (id notNil
+          and: [(isHere value: "source_project_id") and: [isHere value: "target_project_id"]]
+        ),
+        #base => (ForgeJson text: "default_branch" in: project),
+        #commits => commits,
+        #hasMore => commits size >= most
+      }
+    ]
+
   /// Whose the token is, and whether the default branch is out of a flow's reach. Only reads.
   access -> Result(DuoAccess, Exception) =>
     Result tryDo: [
@@ -147,7 +204,18 @@ typed Value subclass: DuoFlows
         ifFalse: ["{account login} is not the account of a person, and a flow acts for a person"]
       problem isNil
         ifTrue: [
-          DuoAccess new: #{#login => account login, #danger => self danger, #ends => self endsSoon}
+          own := (self.hub api
+            ask: #get
+            path: "/personal_access_tokens/self"
+            body: ""
+            token: self.token
+          ) unwrap
+          DuoAccess new: #{
+            #login => account login,
+            #danger => self danger,
+            #ends => (self endsSoon: own),
+            #isFineGrained => ((ForgeJson at: #("granular_scopes") in: own) isKindOf: List)
+          }
         ]
         ifFalse: [DuoAccess new: #{#login => account login, #problem => problem}]
     ]
@@ -164,10 +232,8 @@ typed Value subclass: DuoFlows
     (isClosed value: "developers_can_merge") ifFalse: [^"a Developer may merge into {branch}"]
     nil
 
-  endsSoon -> String =>
-    path := "/personal_access_tokens/self"
-    said := (self.hub api ask: #get path: path body: "" token: self.token) unwrap
-    day := ForgeJson text: "expires_at" in: said
+  endsSoon: own :: JsonValue -> String =>
+    day := ForgeJson text: "expires_at" in: own
     ends := [(DateTime fromString: "{day}T00:00:00Z") asTimestamp] on: Error do: [:_ | ^""]
     left := ends - (Time nowMs div: 1000)
     left < (DuoFlows warnsBefore * 86400) ifTrue: [day] ifFalse: [""]
