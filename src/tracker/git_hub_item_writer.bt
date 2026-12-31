@@ -1,0 +1,118 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// GitHubItemWriter — writes to the issues of one repository on GitHub for one task; see
+/// `ItemWriter`.
+///
+/// GitHub counts pull requests as issues. None is ever taken for one here.
+typed Value subclass: GitHubItemWriter
+  field: hub :: GitHub
+  /// Such as `acme/shop`.
+  field: path :: String
+  field: token :: String
+  field: task :: String
+
+  issues -> String => "/repos/{self.path}/issues"
+
+  api -> ForgeApi => ForgeApi gitHub: self.hub api
+
+  nameOf: number :: Integer -> String =>
+    HostItem new: #{#host => "github.com", #path => self.path, #number => number} |> name
+
+  urlOf: number :: Integer -> String =>
+    "https://github.com/{self.path}/issues/{number}"
+
+  numberIn: item :: JsonValue -> Integer =>
+    (ForgeJson at: #("number") in: item) match: [
+      n :: Integer -> n;
+      _ -> self api unreadable unwrap
+    ]
+
+  /// What GitHub calls the account of the token, or "" for the token of an app.
+  login -> String => (self.hub accountOf: self.token in: self.path) unwrap login
+
+  /// The list of what the account has created is read, and no search is used, which would know a
+  /// new one only later.
+  created -> Integer | Nil =>
+    mark := ItemPlan createdMarkOf: self.task
+    me := self login
+    who := me isEmpty ifTrue: [""] ifFalse: ["&creator={me urlEncoded}"]
+    // It goes by the last change, which no issue has before it is created.
+    since := self sinceBegin: "&since="
+    found := (self api
+      all: "{self issues}?state=all&sort=created&direction=desc{who}{since}"
+      where: [:i :: JsonValue |
+        ((self isPull: i) not and: [self isBy: me in: i])
+          and: [(ForgeJson text: "body" in: i) includesSubstring: mark]
+      ]
+      token: self.token
+    ) unwrap
+    // A lost answer could still have left two behind, and the first is the one.
+    found isEmpty ifTrue: [nil] ifFalse: [self numberIn: found last]
+
+  /// `before` and a day before the task began, for an address, or "" if that isn't known.
+  sinceBegin: before :: String -> String =>
+    day := ItemPlan beginOf: self.task
+    day isEmpty ifTrue: [""] ifFalse: ["{before}{day urlEncoded}"]
+
+  isPull: item :: JsonValue -> Boolean =>
+    (ForgeJson at: #("pull_request") in: item) notNil
+
+  create: title :: String text: text :: String -> Integer =>
+    body := "{text}\n\n{ItemPlan createdMarkOf: self.task}"
+    self numberIn: (self api
+      ask: #post
+      path: self issues
+      body: (Json generate: #{"title" => title, "body" => body})
+      token: self.token
+    ) unwrap
+
+  isOpen: number :: Integer -> Boolean => (self openOne: number) notNil
+
+  /// Anybody can open an issue in a public repository, and could talk an agent into taking that. So
+  /// it has to be by somebody who may write there.
+  mayTake: number :: Integer -> Boolean =>
+    found := (self openOne: number) ifNil: [^false]
+    who := GitHubAuthors loginOf: (ForgeJson at: #("user") in: found)
+    (who isEmpty or: [who endsWith: "[bot]"]) ifTrue: [^false]
+    (self.hub canWrite: who in: self.path token: self.token) unwrap
+
+  /// The issue, or nil if it isn't there, is a pull request, or is closed.
+  openOne: number :: Integer -> JsonValue =>
+    asked := self api ask: #get path: "{self issues}/{number}" body: "" token: self.token
+    asked match: [
+      Result ok: item -> [
+        isOpen := (ForgeJson text: "state" in: item) =:= "open" and: [(self isPull: item) not]
+        isOpen ifTrue: [item] ifFalse: [nil]
+      ] value;
+      Result error: e ->
+        ((ForgeApi is: 404 in: e) or: [ForgeApi is: 410 in: e]) ifTrue: [nil] ifFalse: [e signal]
+    ]
+
+  /// Whether the account of the token, with the login `me`, wrote it. An app isn't told its name.
+  /// But nobody can write as one, and another app would have to know the mark of the task.
+  isBy: me :: String in: item :: JsonValue -> Boolean =>
+    user := ForgeJson at: #("user") in: item
+    me isEmpty
+      ifFalse: [(ForgeJson text: "login" in: user) =:= me]
+      ifTrue: [
+        (ForgeJson text: "type" in: user) =:= "Bot"
+          and: [(ForgeJson at: #("performed_via_github_app") in: item) notNil]
+      ]
+
+  save: text :: String to: number :: Integer report: report :: TrackerReport -> TrackerReport =>
+    me := self login
+    comments := "{self issues}/{number}/comments"
+    since := self sinceBegin: "?since="
+    ItemPlanComment new: #{
+      #api => self api,
+      #token => self.token,
+      #task => self.task,
+      #list => "{comments}{since}",
+      #isOldestFirst => true,
+      #target => comments,
+      #entry => "{self issues}/comments",
+      #change => #patch,
+      #page => "{self urlOf: number}#issuecomment-"
+    }
+      |> save: text because: "" where: [:c :: JsonValue | self isBy: me in: c] report: report

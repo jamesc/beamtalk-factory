@@ -31,7 +31,7 @@ them, so that you find one from the other.
 | work item | an issue on GitLab, as GitLab calls it, written `#58`, see *Links*. *Issue* alone is one in Linear or on GitHub | `items`, `issue` |
 | issue on GitHub | an entry on GitHub that a task is about, written `#12`, or `acme/shop#12` where several repositories can be meant. A pull request there is written `#35` too, and the label before it says which it is | `items`, `issue` |
 | plan | what a stage with `checkAs: plan` hands over. In *Details* its state is the link to it: *Waiting for your approval*, *Waiting for your answer*, *Not approved yet*, *Approved 2 min ago*, *Approved by itself* with the reason, *Not approved*, *Skipped* with the reason if the task left it out, or *Replaced: 2nd plan, approved 2 min ago* if an earlier one was approved before | `checkAs: plan` |
-| saves the plan | what Willow does with an approved plan at the work item: in GitLab's own field for an agent's plan, or as a comment. Where it is saved is on the page of the plan. *Details* only says if that failed: *Not saved on #62: …* | `plan` below `issues` |
+| saves the plan | what Willow does with an approved plan at the work item or issue: in GitLab's own field for an agent's plan, or as a comment. Where it is saved is on the page of the plan. *Details* only says if that failed: *Not saved on #62: …* | `plan` below `issues` |
 | status of an issue on GitHub | GitHub's own status, or else only *open* and *closed* | |
 | status of a work item | GitLab's own status, or the label that stands for it, or else only *open* and *closed* | `status` below `labels` |
 | *has the status Planning now*, *is not set*, *leaves it alone for the rest of this task* | what came of the status that a stage gives the issue. Say *someone has changed*, as Willow doesn't know who | `status` of a stage, `StatusSet` |
@@ -70,6 +70,7 @@ them, so that you find one from the other.
 | draft, *mark as ready* | a pull request that isn't meant for a review yet, and what Willow does to change that | `draft: true` |
 | Willow merges | what Willow does with the pull request after your yes, if the permissions file lets it. Always say of which commit | `factory-merge`, `merge` |
 | merge without your yes, *without asking* | the same if nobody was asked. Say on what grounds | `withoutApproval`, `MergeDecided` |
+| *You are asked because …* | why Willow asks before a merge that it may do without your yes | `reason` in `GateOpened`, `withoutApproval` |
 | merge the main branch into the pull request | what Willow does itself if main has moved on and there is no conflict | `updateBranch` |
 | put on the merge train, *take off* | what Willow does instead of merging where a project on GitLab has merge trains; GitLab merges from there | `mergeTrain` |
 | time; *checks*, *needed you*, *pull request*, *other waiting* in the full log | how long a task was in each stage by the clock, and how much of that went where; the rest is the agent at work. *Details* has the longest of them in words: *4 min, 2 of them waiting for you* | from the times in the `journal` |

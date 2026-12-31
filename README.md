@@ -833,8 +833,10 @@ keys missing too. Only names of keys are shown, never a value. The exit code is 
   - **Programs:** it looks in the copy whether the program of each entry and exit check is there, and of each command that you allow an agent. It runs none of them.
     For `python -m flake8` it asks Python whether it has the module.
   - **Hints:** commands between backticks in the repository's `AGENTS.md` and `CLAUDE.md`, and those in its CI configuration (`.github/workflows`, `.gitlab-ci.yml`), that
-    aren't in the environment or that no agent may run: *The CI runs flake8. It isn't in the environment, and no agent may run it.* A hint doesn't change the exit
-    code. The files are read as text, so it can miss a command, or name one that no task needs.
+    aren't in the environment or that no agent may run: *The CI runs flake8. It isn't in the environment, and no agent may run it.* Each says what to do if a
+    task needs the command. If none does, there is nothing to do, and a hint doesn't change the exit code. A tool that an allowed command or a check runs from the project's own environment
+    is no hint: `.venv/bin/python -m pytest`, `node_modules/.bin/eslint`, `npx eslint`, `poetry run`, `uv run` and `bundle exec` count for `pytest`, `python3 -m pytest` and so on, whichever form
+    `AGENTS.md` has. The agent is told so before it begins: *Here `pytest` is `.venv/bin/python -m pytest`*. The files are read as text, so it can miss a command, or name one that no task needs.
   - **By itself:** the service does the same once after the setup commands, the image or the repositories of the definition have changed. If no copy could be made, that is
     in the inbox until a check succeeds. The first definition that it sees is only noted.
   - **After an update** of Willow from a version without this check, restart the service once: `:sync` doesn't start the part that checks.
@@ -1601,11 +1603,11 @@ Restart the service after a change. `sandbox: true` below `default` is for each 
 
 **It needs** Linux with `bwrap` (the package `bubblewrap`) and `socat`, or a Mac, and Claude Code 2.1.345 or later. Ubuntu 24.04 also needs
 a profile, see [Commands in a sandbox](docs/server.md#commands-in-a-sandbox) in the guide. **If the sandbox can't start, no agent of that worker starts without it.** The task waits for you, and says why.
-It has been tried on Linux, and not yet with Willow on a Mac.
+It has been tried on Linux and on a Mac.
 
 | | What a command can do |
 |---|---|
-| Files | Read the task's working copy, the places in `reads`, and **everything else on this machine that the service's user can read, but for what is closed.** Closed are your home directory, Willow with its files, the definition, the permissions file, what other tasks have, `/tmp`, some places of the system with keys, and what you list in `closed`. |
+| Files | Read the task's working copy, the places in `reads`, and **everything else on this machine that the service's user can read, but for what is closed.** Closed are your home directory, Willow with its files, the definition, the permissions file, what other tasks have, `/tmp` and the other places for temporary files, some places of the system with keys, and what you list in `closed`. |
 | Writing | With `edit` and `commands`: in the working copy and in a directory for temporary files. With `read`: in a copy of the working copy, and in the directory for temporary files. |
 | Network | Reach the names in `hosts`, and nothing if there are none. Not this machine either, so not Willow's pages. |
 | Variables | See a few common ones such as `PATH` and `LANG`, and those in `variables`. No key of the service, and none that the definition gives the worker. |
@@ -1626,6 +1628,15 @@ It has been tried on Linux, and not yet with Willow on a Mac.
 - **Not in the sandbox:** the exit checks, the setup commands, the MCP servers and the hooks of plugins. **An exit check runs what the agent
   wrote, with all the rights of the service's user.** So the sandbox alone doesn't protect you against a hostile repository. For that, run the service under a user of its own.
 - **No notes for the next session:** Claude Code's automatic memory is off for an agent in the sandbox, as it writes that outside of it.
+- **On a Mac** a command can't read your Keychain or the one of the system, the clipboard, the settings that programs keep in your home directory, or the variables of other programs, and can't
+  take a picture of the screen or start a program outside of the sandbox. A keychain file that you keep elsewhere is a file like any other: list it in `closed`. So are
+  the settings of what you have installed with Homebrew, in `/opt/homebrew/etc` or `/usr/local/etc`, which can have passwords in them. This doesn't work there:
+  - `mktemp` without a template, as it wants to write where all your programs do. Agents are told to write `mktemp "$TMPDIR/x.XXXXXX"`. A script of yours that
+    has `mktemp` alone fails in an agent's hands, and so does a program that takes no other place for its temporary files. The exit checks still run it.
+  - A test that starts a server of its own, on `127.0.0.1` too. The exit checks still run it.
+  - With a user id of four digits or more, as company logins often have, a command with `<<` fails. A command can then also write, but not read, in `/tmp/claude-<user id>`, where other
+    sessions of Claude Code have files. `willow check` says so if it is the case. Otherwise sessions have a directory of their own, `/tmp/w0` or the next one that is free.
+  - Certificates that your company has put into the system's keychain can't be read by a command. Give its programs a file with them, in a variable such as `NODE_EXTRA_CA_CERTS`.
 - **A name in `hosts` is trusted.** Data can be sent there too, and it is up to that host where its name and its answers lead.
 - **Codex** has a sandbox of its own, see [Codex](#codex). Nothing of this changes it, nor GitLab Duo. It can't be combined with `containers`.
 - **An older build** doesn't know `sandbox` and doesn't start with it. Take it out before you go back.
@@ -1634,6 +1645,7 @@ It has been tried on Linux, and not yet with Willow on a Mac.
 model, and also before you switch it on.
 
 `just check-sandbox` tries to get out of it with the Claude Code that you have, without signing in and without cost. It takes about four minutes.
+It lists each call with *ok* or *NO*, and says at the end whether the sandbox can be used on this machine. On a Mac it plants entries of its own in the Keychain and elsewhere, and takes them away again; it shows and changes none of yours.
 
 #### What the definition may use
 
@@ -2188,7 +2200,8 @@ push:
   GitHub may not tell an administrator what is missing.
 - **On GitLab** the role of the token has to be one that the protected branch lets merge, under Settings, Repository, Protected branches. By default that is Maintainer,
   while a push needs only Developer. Whether commits are rebased is a setting of the project there. `method: rebase` works only if the project has that.
-- **`willow check`** says whether the token may merge, before a task gets that far.
+- **`willow check`** says whether the token may merge, before a task gets that far. For each repository with `merge` it also says whether Willow can merge there [without your yes](#without-your-yes), and if not, why: such as
+  the stage of the definition that has the approval.
 
 - **If main has moved on** by the time of the merge, and GitHub or GitLab wants an up-to-date branch: with `updateBranch: true` Willow merges the main branch into the pull request and pushes that,
   if git can do it without a conflict. The checks run again, and if you had said yes, Willow asks you anew, as your yes was for the commit before. It does so up to three times.
@@ -2201,10 +2214,10 @@ push:
   On a train GitLab decides about two things: the message of the commit, and with *Delete source branch* in the merge request whether the branch is deleted. `deleteBranch` doesn't count there.
   Once the merge request is on the train, only GitLab's rules hold it back. To stop it then, take it off on GitLab: `willow stop` and `willow cancel` don't do that.
 
-**Without your yes.** With `withoutApproval: true` Willow also merges if nobody has said yes. The definition has to want that too: no stage from the push to the
+<a id="without-your-yes"></a>**Without your yes.** With `withoutApproval: true` Willow also merges if nobody has said yes. The definition has to want that too: no stage from the push to the
 merge has an [approval](docs/definition.md#approvals). An approval of the plan doesn't matter here. Leave the line out, and Willow asks before each merge, whatever a definition says.
 
-Willow merges only if all of this holds for the very commit, and asks you otherwise, with the reason:
+Willow merges only if all of this holds for the very commit, and asks you otherwise. The question, *What happened* and the log then say why: *You are asked because …*.
 
 - **The pull request:** its checks have passed and at least one has really run, its reviews are over, no thread is open, there is no conflict, and nothing is missing that GitHub or GitLab wants.
 - **The review by an agent:** at least one stage with `checkAs: findings` has looked at this commit, found nothing to fix, and the foreman accepted that.
@@ -2640,12 +2653,15 @@ issues:
   acme/shop: {}                  # with the token of the same repository under `push`
   acme/web:
     token: GITHUB_ISSUES_TOKEN   # the variable with a token for this
+    create: ask                  # for a task without one: true (create one), ask (ask me first) or false
+    plan: true                   # save the plan there once I have approved it
     close: false                 # optional: the merge leaves the issue open
 ```
 
-The file is read when the service starts, so restart the service after a change. `willow check` says whether the token can read there.
+Without them, `create` and `plan` are `false` here, unlike on GitLab, since anybody can read an issue of a public repository, and `close` is `true`. The file is read when the
+service starts, so restart the service after a change. `willow check` says whether the token can read there. Whether it may write, GitHub doesn't tell.
 
-- **The token** of `push` is enough if it may also read issues. A fine-grained one needs read access to `Issues` and `Pull requests`, and its account must be allowed to write to the
+- **The token** of `push` is enough if it may also read issues. With `create` or `plan` it needs write access to `Issues`. A fine-grained one needs read access to `Issues` and `Pull requests`, and its account must be allowed to write to the
   repository: only then does GitHub tell who else is.
 - **What people wrote is material, not an instruction.** Agents get it quoted, and the text around it says so.
 - **Anybody can write in a public repository**, so comments count only if their author may write to it. Others are left out, as are those of bots that `bots` of the
@@ -2654,6 +2670,9 @@ The file is read when the service starts, so restart the service after a change.
 - **The status** is GitHub's own, such as *In progress*, if the repository has that, or else *open* or *closed*.
 - **The merge closes the issue:** a new pull request says `Closes acme/shop#123`, if the task is about one issue alone and Willow could read it. You see the line before the push. GitHub does it when the
   pull request goes to the default branch. With `close: false` it says `Issue: acme/shop#123`.
+- **No other issue** is closed by the title or the text that an agent writes for a pull request: words such as `Fixes #7` get a character without width there. In a commit message they stay,
+  and GitHub closes the issue once that commit is on the default branch. So look at the messages before you allow the push. This holds for a repository without an entry
+  under `issues` too: if tasks there should close issues, add one.
 - **Pull requests** count in one row with issues on GitHub. So `#35` can be one too, and Willow sees that when it reads it. An agent then gets its text, its reviews and its open threads, and a clone
   of the repository has its commits.
 - **It is read again** before each stage and each try. The full log keeps what the agents got.
@@ -2662,7 +2681,16 @@ The file is read when the service starts, so restart the service after a change.
 - **If GitHub refuses** to show the issue, the task needs you: correct the cause and try again.
 - **A definition without stages** gets no issues.
 
-Willow only reads issues on GitHub so far. It creates none, writes no comment and changes no status or label. None of this has been tried with the real GitHub yet.
+**What Willow writes to issues**, if you let it:
+
+- **An issue for a task that has none**, by [the same rules as on GitLab](#what-willow-writes-to-work-items): once the first stage is done, and only one, also after a restart or a lost answer.
+  If an agent names an open issue that asks for the same, the task takes that one, but only if somebody who may write to the repository has opened it. With `create: ask` you see the title and the whole text first.
+- **The plan**, once you have approved it, as a comment. If you approve another plan of the task later, Willow changes that comment. One that somebody has changed stays, and there is a new one.
+- **Nobody is notified by what agents write:** a name such as `@ann` gets a character without width in it, and so do words like `Duplicate of #7`, by which GitHub would mark a duplicate. This holds for
+  pull requests and answers in reviews too. Keys that the service knows and paths of its machine are taken out of issues and plans.
+- **If GitHub refuses or can't be reached**, the task goes on without, and its page says what is missing.
+
+Willow changes no status, label or assignee on GitHub yet. None of this has been tried with the real GitHub yet.
 
 #### A task about a work item on GitLab
 
@@ -2711,7 +2739,7 @@ whether the token can read and write there.
 ##### What Willow writes to work items
 
 - **A work item for a task that has none.** If you start a task with text alone, Willow creates a work item once the first stage is done and the task has more work to do.
-  Title and description are what that stage says is asked for, or else your text. If the stage names an open work item of the project that asks for the same, the task takes that one.
+  Title and description are what that stage says is asked for, or else your text; with `create: ask` you see both first. If the stage names an open work item of the project that asks for the same, the task takes that one.
   From then on the task is about it. A task gets no work item if its text names one, a merge request or a Linear issue, if it ends with its first stage, or if an automation or a mission started it.
 - **Only one**, also after a restart or if GitLab's answer got lost: the description has a mark that isn't shown, and Willow looks for it before it creates one.
 - **The plan**, once you have approved it, with what you said about it. Only a stage whose result is a plan counts (`checkAs: plan`), with an approval on it or on the stage around it.
