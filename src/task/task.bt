@@ -1586,6 +1586,7 @@ typed Server subclass: Task
       #tracker -> self trackerEnded: answer;
       #look -> self lookEnded: answer;
       #issues -> self issuesAnswered: answer;
+      #item -> self itemEnded: answer;
       #result -> self resultChecked: answer;
       // One after a merge of the service's own is a `#check` too.
       #check ->
@@ -1883,6 +1884,7 @@ typed Server subclass: Task
         #blueprint => blueprint,
         #request => request,
         #items => event items,
+        #writes => (ItemWrites from: event),
         #tests => (TouchedTests in: event data),
         #maxStages => self.settings maxStages,
         #mendsMain => (TaskOrigin in: event data) match: [
@@ -2377,6 +2379,7 @@ typed Server subclass: Task
       x :: AwaitPull -> self awaitPull: x;
       x :: CheckClaim -> self checkClaim: x;
       x :: ReadIssues -> self readIssues: x;
+      x :: WriteItem -> self writeItem: x;
       x :: StartTask -> self startTask: x;
       x :: ChooseWay -> self chooseWay: x;
       x :: HoldTask -> self hold: x
@@ -2526,6 +2529,67 @@ typed Server subclass: Task
           ]
       ] value;
       _ -> nil
+    ]
+    nil
+
+  // --- Writing to a work item of a code host ---
+
+  /// Nothing here holds the task either. What isn't written stands on its page.
+  writeItem: x :: WriteItem -> Nil =>
+    self.leaving isNil ifFalse: [^nil]
+    current := self definitionNow
+    current isNil ifTrue: [^self waitFor: "no definition has loaded from {self.settings root}"]
+    (ItemStep of: x in: current task: self.taskId settings: self.settings) match: [
+      Result ok: step -> [
+        self.waitingFor := nil
+        self releaseSlot
+        job := ItemJob spawn
+        self begin: #item job: job call: ((self ask: job then: #itemEnded:) run: step order: x)
+      ] value;
+      Result error: why -> self itemNotWritten: x because: why
+    ]
+    nil
+
+  itemNotWritten: x :: WriteItem because: why :: String -> Nil =>
+    report := (ItemJob reportOf: x item) without: why
+    self write: (JournalEvent
+      itemWritten: x stage
+      what: x what
+      item: (x item isEmpty ifTrue: [nil] ifFalse: [x item])
+      outputs: report outputs
+    )
+
+  /// An `ItemJob` always answers, as a `TrackerJob` does. It is simply done again if it was cut
+  /// off, since it looks first at what is there.
+  itemEnded: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.work := nil
+    due := self.walk match: [
+      walk :: BlueprintWalk -> walk itemToWrite;
+      _ -> nil
+    ]
+    due match: [
+      x :: WriteItem -> answer match: [
+        Result ok: {#written, item, outputs} -> [
+          self.trackerFailures := 0
+          self write: (JournalEvent itemWritten: x stage what: x what item: item outputs: outputs)
+        ] value;
+        Result error: e -> [
+          self.trackerFailures := self trackerFailures + 1
+          why := "it is not known whether GitLab has it, since that was cut off ({e kind})"
+          self trackerFailures >= self.settings maxAttempts
+            ifTrue: [
+              self.trackerFailures := 0
+              self itemNotWritten: x because: why
+            ]
+            ifFalse: [
+              self
+                waitFor: why
+                thenAfter: (self.settings backoff intervalForAttempt: self trackerFailures - 1)
+            ]
+        ] value;
+        _ -> nil
+      ];
+      _ -> self pump
     ]
     nil
 
@@ -2707,7 +2771,8 @@ typed Server subclass: Task
     job := PushJob spawn
     self begin: #push job: job call: ((self ask: job then: #pushEnded:) run: step question: asked)
 
-  /// The work items and merge requests that the task's text names.
+  /// The work items and merge requests that the task's text names, and the work item that the
+  /// service has created for it.
   itemsHere -> List(String) =>
     self.walk match: [
       walk :: BlueprintWalk -> walk items;
