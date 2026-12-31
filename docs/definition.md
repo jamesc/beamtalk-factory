@@ -240,6 +240,7 @@ has a part in it.
 - **The names** are those of your Linear team, GitLab project or GitHub repository. Upper and lower case don't matter. On GitLab it is the name of a label if
   [labels stand for the status](../README.md#what-willow-writes-to-work-items), such as `"status::doing"`.
   On GitHub they are *Draft*, *Backlog*, *Todo*, *In progress* and *In review*, or [labels](../README.md#a-task-about-an-issue-on-github) where the repository has no status.
+- **`willow check`** names a status that the team or project doesn't have, and the Setup page shows the status of each stage.
 - **If the work goes back**, from `verify` to `build`, the issue is *In progress* again.
 - **A stage without `status`** leaves the status as it is. A part without one has that of the stage around it. A skipped stage sets nothing.
 - **If somebody changes the status** while the task runs, or closes the issue, Willow leaves it alone for the rest of the task. The task's page says so,
