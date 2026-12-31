@@ -1,0 +1,160 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ItemBook — the work items of the project `acme/app` on a server that stands in for GitLab, as
+/// far as the service writes them: it creates some, saves plans in the field and writes comments.
+/// `GitLabItemPages` has the rest. It outlives a service that a test kills.
+Actor subclass: ItemBook
+  /// Those that were created, by their number, with the state.
+  state: items = #{58 => #{"iid" => 58, "description" => "The list.", "state" => "opened"}}
+  /// The plan in the field of each work item. Nil if the server knows no such field.
+  state: plans = #{}
+  /// Whether the token's user may change it. If not, GitLab says that all went well.
+  state: mayPlan = true
+  state: notes = #()
+  /// Of each write, what it was.
+  state: writes = #()
+  /// What goes wrong with the next writes: `#down`, `#refused`, or `#lost` for one that is carried
+  /// out without an answer.
+  state: faults = #()
+
+  class slow: answer =>
+    answer match: [
+      {#hangs, done} -> [
+        Timer sleep: 4000
+        done
+      ] value;
+      other -> other
+    ]
+
+  /// For `GitLabServer`, for `book`.
+  class pagesOf: book =>
+    base := "{GitLabItemPages project}/issues"
+    all := GitLabItemPages with: GitLabItemPages issue notes: #()
+    all := all merge: #{
+      "GET /user" => GitLabItemPages bot,
+      "GET {base}" => [:_ | book created],
+      "POST {base}" => [:r | self slow: (book create: r body)],
+      "POST /graphql" => [:r | book graph: r body]
+    }
+    #(58, 59) do: [:number |
+      notes := "{base}/{number}/notes"
+      all := all merge: #{
+        "GET {base}/{number}" => [:_ |
+          (book itemAt: number) match: [
+            {status, value} -> {status, value};
+            item -> GitLabItemPages issue merge: item
+          ]
+        ],
+        "GET {notes}" => [:_ | book notes],
+        "POST {notes}" => [:r | book comment: r body]
+      }
+      #(100, 101, 102)
+        do: [:id | all := all at: "PUT {notes}/{id}" put: [:r | book change: id to: r body]]
+    ]
+    all
+
+  items => self.items
+
+  notes => self.notes
+
+  writes => self.writes
+
+  planOf: number => self.plans at: number ifAbsent: [""]
+
+  set: number plan: text =>
+    self.plans := self.plans at: number put: text
+    nil
+
+  withoutField =>
+    self.plans := nil
+    nil
+
+  forbidPlans =>
+    self.mayPlan := false
+    nil
+
+  faults: list =>
+    self.faults := list
+    nil
+
+  close: number =>
+    self.items := self.items at: number put: ((self.items at: number) at: "state" put: "closed")
+    nil
+
+  noted: text by: user =>
+    self.notes := self.notes addFirst: #{
+      "id" => 100 + self.notes size,
+      "body" => text,
+      "author" => user,
+      "system" => false,
+      "internal" => false,
+      "created_at" => "2026-05-09T10:00:00.000Z"
+    }
+    self.notes first
+
+  /// What a write answers: `answer`, which is only asked for if it is carried out.
+  write: what do: answer =>
+    fault := self.faults isEmpty ifTrue: [#none] ifFalse: [self.faults first]
+    self.faults := self.faults isEmpty ifTrue: [#()] ifFalse: [self.faults rest]
+    fault =:= #down ifTrue: [^{503, #{"message" => "down"}}]
+    fault =:= #refused ifTrue: [^{403, #{"message" => "403 Forbidden"}}]
+    self.writes := self.writes add: what
+    done := answer value
+    fault =:= #hangs ifTrue: [^{#hangs, done}]
+    fault =:= #lost ifTrue: [{502, #{"message" => "gone"}}] ifFalse: [done]
+
+  create: body =>
+    self
+      write: "create"
+      do: [
+        number := 58 + self.items size
+        #{"title" => title, "description" => text} := (Json parse: body) unwrap
+        item := #{"iid" => number, "title" => title, "description" => text, "state" => "opened"}
+        self.items := self.items at: number put: item
+        {201, item}
+      ]
+
+  itemAt: number =>
+    self.items at: number ifAbsent: [{404, #{"message" => "404 Not found"}}]
+
+  created =>
+    (self.items keys reject: [:n | n =:= 58]) sort reversed collect: [:n | self.items at: n]
+
+  comment: body =>
+    #{"body" => text} := (Json parse: body) unwrap
+    self write: "comment" do: [{201, self noted: text by: GitLabItemPages bot}]
+
+  change: id to: body =>
+    #{"body" => text} := (Json parse: body) unwrap
+    self
+      write: "comment changed"
+      do: [
+        self.notes := self.notes
+          collect: [:n | (n at: "id") =:= id ifTrue: [n at: "body" put: text] ifFalse: [n]]
+        #{"id" => id}
+      ]
+
+  graph: body =>
+    #{"query" => query, "variables" => given} := (Json parse: body) unwrap
+    self.plans isNil ifTrue: [
+      ^#{
+        "errors" => #(#{"message" => "Field 'agentPlan' doesn't exist on type 'WorkItemFeatures'"})
+      }
+    ]
+    (query startsWith: "query") ifTrue: [
+      number := (given at: "iid") asInteger
+      item := #{
+        "id" => "gid://gitlab/WorkItem/{number}",
+        "features" => #{"agentPlan" => #{"content" => self planOf: number}}
+      }
+      ^#{"data" => #{"namespace" => #{"workItem" => item}}}
+    ]
+    number := ((given at: "id") split: "/") last asInteger
+    self
+      write: "plan"
+      do: [
+        self.mayPlan ifTrue: [self.plans := self.plans at: number put: (given at: "text")]
+        item := #{"features" => #{"agentPlan" => #{"content" => self planOf: number}}}
+        #{"data" => #{"workItemUpdate" => #{"errors" => #(), "workItem" => item}}}
+      ]
