@@ -21,6 +21,21 @@ test: _beamtalk
     beamtalk test
     cd live && beamtalk test
 
+# Run one part of the test suite, as CI does on several machines: just test-part 2/4
+test-part part: _beamtalk
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for name in $(compgen -e FACTORY_ || true); do unset "$name"; done
+    python3 scripts/test_part.py {{part}}
+
+# Run the tests of live/ alone
+test-live: _beamtalk
+    cd live && beamtalk test
+
+# See that the parts of the test suite have each test class once
+check-parts parts="4":
+    python3 scripts/test_part.py --check {{parts}}
+
 # Kill a real service at random moments and check that every task ends once
 kill-rounds rounds="6" tasks="24": build
     python3 scripts/kill_rounds.py {{rounds}} {{tasks}}
