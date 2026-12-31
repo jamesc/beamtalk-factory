@@ -1,0 +1,215 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// SandboxRules — how the commands of an agent of Claude Code run if its permission has a
+/// `sandbox`: in whatever form it writes them, and without a list. What a command may not do, the
+/// system refuses.
+///
+/// | Level | what commands can write |
+/// |---|---|
+/// | `#read` | the temporary directory of the session, and its `WorkspaceCopy` if it has one |
+/// | `#edit`, `#commands` | the same, and the workspace |
+/// | `#all` | everything: it has no sandbox |
+///
+/// The entries of `commands` are no rules for the agent then. They still say which checks the
+/// service may run itself.
+///
+/// **What a command can't read:** the home directory and what the service has of its own: its data
+/// with the workspaces of other tasks, the definitions, and the files of the operator.
+///
+/// **Pushes.** No command has a key for one, and no code host can be on the list of hosts. The
+/// rules here only say so at once, instead of an error of the network.
+///
+/// `ClaudeBackend` starts no agent if Claude Code doesn't confirm its sandbox.
+typed Object subclass: SandboxRules
+
+  /// Whether an agent of `harness` with `permission` is in it. Codex has one of its own.
+  class isFor: harness :: String permission: permission :: AgentPermission -> Boolean =>
+    harness =:= "claude-code" and: [permission sandbox notNil and: [permission level =/= #all]]
+
+  /// Of the levels, only `#read` has no workspace to write in.
+  class isReadOnly: permission :: AgentPermission -> Boolean =>
+    permission level =:= #read
+
+  /// What the program itself gets, whatever the definition says. Its own notes would be a way out:
+  /// it writes them outside of the sandbox, and shows them to the next session as the user's.
+  class environment -> Dictionary(String, String) =>
+    #{"CLAUDE_CODE_DISABLE_AUTO_MEMORY" => "1"}
+
+  /// Where Claude Code has its sign-in and its sessions, which can be outside of the home
+  /// directory.
+  class claudeDir -> String =>
+    home := (System getEnv: "HOME" default: "") trim
+    set := (System getEnv: "CLAUDE_CONFIG_DIR" default: "") trim
+    set isEmpty ifFalse: [^set]
+    home isEmpty ifTrue: [""] ifFalse: ["{home}/.claude"]
+
+  /// The rules against writing such notes all the same: the program lets its agent do that wherever
+  /// else it may write.
+  class notes -> List(String) =>
+    dir := self claudeDir
+    (dir startsWith: "/") ifFalse: [^#()]
+    #(dir, TruePath of: dir) unique collect: [:each :: String | "Edit(/{each}/projects/**)"]
+
+  /// Whether `error` is about the sandbox. An option can be wrong for other reasons too.
+  class isFault: error :: AgentError -> Boolean =>
+    error kind =:= "sandbox_unavailable"
+      or: [error kind =:= "invalid_option" and: [error displayString includesSubstring: "sandbox"]]
+
+  /// Whether one of `pushes` refuses `command`.
+  class isPush: command :: String -> Boolean =>
+    command matchesRegex: "^(git (-.* )?push|gh pr merge|glab mr merge)\\b.*"
+
+  /// What Claude Code refuses an agent although it is in the sandbox. The second is for `git -C
+  /// <clone> push`. A commit with the word in its message is no push.
+  class pushes -> List(String) =>
+    #("Bash(git push*)", "Bash(git -* push*)", "Bash(gh pr merge*)", "Bash(glab mr merge*)")
+
+  /// Longer than the usual 5 s: it covers the start of the program and of its sandbox.
+  class startMs -> Integer => 30000
+
+  /// `config` with what the backend takes for the sandbox.
+  ///
+  /// - `closed` are the places of the service.
+  /// - `open` are those of them that this agent needs all the same.
+  /// - `kept` are places in the workspace that nobody but the service writes.
+  /// - `copy` is the `WorkspaceCopy`, or nil.
+  /// - `names` are the variables of the agent's environment that the service has set for commands.
+  class config: config :: Dictionary
+      permission: permission :: AgentPermission
+      closed: closed :: List(String)
+      open: open :: List(String)
+      kept: kept :: List(String)
+      copy: copy :: String | Nil
+      variables: names :: List(String) -> Dictionary =>
+    settings := permission sandbox ifNil: [SandboxSettings new]
+    sandbox :: Dictionary := #{
+      "readOnly" => (self isReadOnly: permission),
+      "allowEnv" => (names ++ settings variables) unique,
+      "filesystem" => #{
+        "allowRead" => (self thereOf: settings reads ++ open),
+        "denyRead" => (self closedOf: closed ++ settings closed),
+        "denyWrite" => (self thereOf: kept)
+      },
+      "network" => #{"allowedDomains" => settings hosts}
+    }
+    copy isNil ifFalse: [sandbox := sandbox at: "copyDir" put: copy]
+    limit := config at: "readTimeoutMs" ifAbsent: [self startMs]
+    config at: "sandbox" put: sandbox |> at: "readTimeoutMs" put: limit
+
+  /// Variables of an agent that say nothing secret and that its commands need: what
+  /// `HarnessPermission env:permission:` sets for git, and whom to trust on the network.
+  class passedNames -> List(String) =>
+    #(
+      "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_GLOBAL",
+      "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR"
+    )
+
+  /// What a person is told if the backend doesn't start an agent, for the reason `why`.
+  class whyNoAgent: why :: String -> String =>
+    "the sandbox can't start, and this agent may not run without it: {why}. {self remedy}"
+
+  class remedy -> String =>
+    System osPlatform =:= "linux"
+      ifTrue: [
+        "It needs Claude Code {self oldest} or newer, and what 'Commands in a sandbox' in docs/server.md says"
+      ]
+      ifFalse: ["It needs Claude Code {self oldest} or newer"]
+
+  /// `ClaudeBackend` takes no older one.
+  class oldest -> String => "2.1.345"
+
+  /// The programs that it needs on Linux; on a Mac it is a part of the system.
+  class programs -> List(String) =>
+    System osPlatform =:= "linux" ifTrue: [#("bwrap", "socat")] ifFalse: [#()]
+
+  /// `closed` and the other places that no command reads, under each name that they have.
+  class closedOf: closed :: List(String) -> List(String) =>
+    home := (System getEnv: "HOME" default: "") trim
+    // The backend closes the home directory itself, by the name that it has there.
+    homes := home isEmpty ifTrue: [#()] ifFalse: [MountAlias of: (TruePath of: home)]
+    all := self thereOf: closed ++ self secretPlaces ++ self sharedPlaces
+    more := all flatMap: [:each :: String | MountAlias of: each]
+    (all ++ (self thereOf: more ++ homes)) unique
+
+  /// A rule for a place that isn't there can stop the sandbox. `File exists:` knows files only.
+  class thereOf: paths :: List(String) -> List(String) =>
+    (paths collect: [:each :: String | TruePath of: each]) unique
+      select: [:each :: String | (File entryType: each) isOk]
+
+  /// Where other programs leave files that anybody may read. The directory of the session is in one
+  /// of them and stays open. Not on a Mac, where programs of the system need theirs.
+  class sharedPlaces -> List(String) =>
+    System osPlatform =:= "linux"
+      ifTrue: [#("/tmp", "/var/tmp", "/dev/shm", File tempDirectory)]
+      ifFalse: [#()]
+
+  /// Where keys and logins are, whichever place around them is opened. The home directory is
+  /// closed as a whole.
+  class secretPlaces -> List(String) =>
+    home := (System getEnv: "HOME" default: "") trim
+    own := home isEmpty
+      ifTrue: [#()]
+      ifFalse: [
+        #(
+          ".ssh", ".aws", ".azure", ".gnupg", ".kube", ".docker", ".netrc", ".git-credentials",
+          ".npmrc", ".pypirc", ".cargo/credentials.toml", ".cargo/credentials", ".config/gh",
+          ".config/glab-cli", ".config/gcloud", ".config/op", ".config/git/credentials", ".codex",
+          ".claude", ".claude.json", ".beamtalk/workspaces", ".factory", ".erlang.cookie",
+          ".m2/settings.xml", ".gradle/gradle.properties", ".gem/credentials", ".bundle/config",
+          ".composer/auth.json", ".hex/hex.config", ".config/containers", ".config/pip",
+          ".config/rclone", ".config/hub", ".config/rebar3", ".local/share/keyrings",
+          ".password-store", ".pgpass", ".my.cnf", ".vault-token", ".terraform.d", ".gitconfig",
+          "Library/Keychains", "Library/Cookies"
+        )
+          collect: [:each :: String | "{home}/{each}"]
+      ]
+    // Those of a server that `server/willow-server` has set up.
+    // What the system keeps from others is readable if the service runs as root.
+    claude := self claudeDir isEmpty ifTrue: [#()] ifFalse: [#(self claudeDir)]
+    own ++ claude
+      ++ #(
+        "/etc/willow", "/var/lib/willow-server", "/etc/shadow", "/etc/gshadow", "/etc/sudoers",
+        "/etc/sudoers.d", "/etc/ssl/private"
+      )
+
+  /// Directories in which many programs have something, and some of them logins. So they are opened
+  /// only in parts.
+  class mixedPlaces -> List(String) =>
+    home := (System getEnv: "HOME" default: "") trim
+    home isEmpty
+      ifTrue: [#()]
+      ifFalse: [
+        #(".config", ".local", ".local/share", ".local/state", ".cache", "Library")
+          collect: [:each :: String | "{home}/{each}"]
+      ]
+
+  /// `prompt` with that for an agent in the sandbox, or as it is for any other.
+  class add: permission :: AgentPermission to: prompt :: String for: harness :: String -> String =>
+    (self isFor: harness permission: permission)
+      ifTrue: ["{prompt}\n\n{self adviceFor: permission}"]
+      ifFalse: [prompt]
+
+  /// For an agent that has a `WorkspaceCopy`; it comes after `adviceFor:`.
+  class adviceOnCopy: path :: String -> String =>
+    "Your commands can also write in a copy of your workspace in {path}. Run builds and tests there, as they often write files. It was made when you started and is deleted when you are done, so what you change in it reaches nobody. Read and quote the files of your workspace, not those of the copy."
+
+  /// What an agent has to know to work in it.
+  class adviceFor: permission :: AgentPermission -> String =>
+    settings := permission sandbox ifNil: [SandboxSettings new]
+    reads := self isReadOnly: permission
+    writes := reads
+      ifTrue: ["You can't change the files of your workspace, neither with them nor in another way. They can write in the directory that $TMPDIR names."]
+      ifFalse: ["They can write in your workspace and in the directory that $TMPDIR names, and nowhere else."]
+    hosts := settings hosts isEmpty
+      ifTrue: ["They reach no host on the network."]
+      ifFalse: ["On the network they reach only these hosts: {settings hosts join: ", "}."]
+    opened := settings reads isEmpty ifTrue: [""] ifFalse: [", but for {settings reads join: ", "}"]
+    #(
+      "Your commands run in a sandbox. Write them in any form: no list limits them, so pipes, loops, scripts and several commands in one line are fine.",
+      writes,
+      hosts,
+      "They can't read the home directory{opened}, nor what other tasks have. A server that you start, for a test say, is reached only by the command that started it.",
+      "You can't push, merge or ask for a review: the service does that. You have no tools that fetch pages.",
+      "If something is refused or can't be reached, don't look for a way around it. Do without it, and if your task needs it, say which host, file or variable is missing."
+    ) join: " "

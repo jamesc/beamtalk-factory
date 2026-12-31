@@ -78,6 +78,11 @@ typed Value subclass: TaskHistory
       #IssueNoted -> base;
       #ItemWritten -> base add: (self tellItem: event in: after) in: (after placeNamed: name);
       #IssuesRead -> (base add: (self tellIssues: event) in: (after placeNamed: name)) knowing: d;
+      #WayChosen -> (SkippedStage in: event) match: [
+        left :: SkippedStage ->
+          base add: (self tell: event in: before after: after) in: (before placeLeft: left stage);
+        _ -> base
+      ];
       kind -> [
         isOver := #(#TaskCompleted, #TaskFailed, #TaskCancelled) includes: kind
         named := before placeNamed: name
@@ -114,6 +119,54 @@ typed Value subclass: TaskHistory
     self withLines: (self.lines
       collect: [:l :: StoryLine | l isResult ifTrue: [l withLog: (links ofLine: l)] ifFalse: [l]]
     )
+
+  /// With a line for each part that a finished task never came to, in the last visit of the stage
+  /// around it: before the parts that come after it. `way` are the stages of `story`.
+  withNeedless: way :: List(StagePart) of: story :: TaskStory -> TaskHistory =>
+    needless := (way reject: [:s :: StagePart | s inner isEmpty]) flatMap: [:s :: StagePart |
+      StageStrip leavesOf: s inner in: ""
+        |> collect: [:pair |
+          {_, part} := pair
+          part
+        ]
+        |> select: [:p :: StagePart | p state =:= #needless]
+    ]
+    needless
+      inject: self
+      into: [:all :: TaskHistory :part :: StagePart | all withNeedless: part in: story]
+
+  withNeedless: part :: StagePart in: story :: TaskStory -> TaskHistory =>
+    (story placeLeft: part name) match: [
+      place :: StoryStage -> [
+        order := story stages collect: [:s :: StageNote | s name]
+        own := (order indexOf: part name) ifNil: [0]
+        // How many lines come before it, and before the visit.
+        after :: Integer | Nil := nil
+        start :: Integer | Nil := nil
+        number := 0
+        self.lines do: [:l :: StoryLine |
+          l stage match: [
+            s :: StoryStage -> [
+              isWithin := s group =:= place group
+              (isWithin and: [start isNil]) ifTrue: [start := number]
+              // A line of the stage around it has no place among the parts.
+              here := (order indexOf: s key) ifNil: [0]
+              (isWithin and: [here < own]) ifTrue: [after := number + 1]
+            ] value;
+            _ -> nil
+          ]
+          number := number + 1
+        ]
+        first := start ifNil: [^self]
+        before := after ifNil: [first]
+        at := (self.lines at: (before max: 1)) at
+        what := part note isEmpty ifTrue: ["Not needed"] ifFalse: [part note]
+        line := StoryLine who: TaskHistory service what: what at: at
+        self withLines: (self.lines take: before) ++ #(line withStage: place)
+          ++ (self.lines drop: before)
+      ] value;
+      _ -> self
+    ]
 
   // --- Results ---
 
@@ -492,9 +545,18 @@ typed Value subclass: TaskHistory
     pair match: [
       {who, what} ->
         StoryLine who: who what: what at: event timestamp
-          |> withWhole: (self wholeOf: event in: before);
+          |> withWhole: (self wholeOf: event in: before)
+          |> withLinks: (self linksOf: event);
       _ -> nil
     ]
+
+  /// What the service says of the main branch begins with the address of the pull request.
+  linksOf: event :: JournalEvent -> List(Tuple(String, String, String)) =>
+    event kind =:= #PullRequestChecked ifFalse: [^#()]
+    url := ("{event data at: "why"}" split: " ") first replaceRegex: ":\\z" with: ""
+    (url matchesRegex: "^https?://.+/(pull|merge_requests)/[0-9]+\\z")
+      ifTrue: [#({url, ForgeTerms numberedPull: url, url})]
+      ifFalse: [#()]
 
   /// What a person wrote, if the line has only a part of it and nothing else on the page has more.
   wholeOf: event :: JournalEvent in: story :: TaskStory -> String =>
@@ -559,8 +621,7 @@ typed Value subclass: TaskHistory
         };
       #StopEnded -> {person, "Let it continue"};
       #WayChosen -> (SkippedStage in: event) match: [
-        left :: SkippedStage ->
-          {service, "Skipped {before labelOf: left stage}: {left reasonText}"};
+        left :: SkippedStage -> {service, "Skipped: {left reasonText}"};
         _ -> nil
       ];
       #WentBack ->
@@ -643,6 +704,7 @@ typed Value subclass: TaskHistory
       "merged" -> "{pull} was merged";
       "closed" -> "{pull} was closed";
       "rewritten" -> "The branch was rewritten: {why}";
+      "waiting" -> "It didn't come in time: {why}";
       other -> "{other}: {why}"
     ]
     {self forgeIn: why, Excerpt of: what to: StoryLine size}

@@ -18,12 +18,12 @@ type AttemptStep = #none | #session | #turn | #step | #takes | ReportStep
 /// It does not wait for the backend: each call is a `PendingCall` whose answer
 /// comes back as a message, so no method is running here while the agent works
 /// and this class can be reloaded any number of times during a turn. Only
-/// `prepare:` blocks. Two reloads of this class or of `LocalRunner` during it
+/// `prepare:` and a `WorkspaceCopy` block. Two reloads of this class or of `LocalRunner` during one
 /// make the VM kill this process; the run then starts another attempt, which
 /// costs it no retry.
 ///
 /// The guard's death is usually dealt with by the `Run`. In case that is gone
-/// too, this process then kills the backend and stops. During `prepare:` it
+/// too, this process then kills the backend and stops. During those two it
 /// only notices afterwards, so a setup command can still run on until its end.
 ///
 /// What the agent does goes to the run as an `AgentActivity`, for looking on. However much
@@ -269,7 +269,6 @@ typed Server subclass: RunAttempt
     // A rebuilt workspace has none of the old session's work in it.
     (ws at: "created_now") ifTrue: [self.resumeId := nil]
     self.secrets at: #workspace put: path
-    self tell: {#workspace, path}
     config := self.spec permittedConfig
     self.resumeId isNil ifFalse: [config := config at: "resumeSessionId" put: self.resumeId]
     plugins isEmpty ifFalse: [config := config at: "pluginDirs" put: plugins]
@@ -291,6 +290,18 @@ typed Server subclass: RunAttempt
         ifTrue: [trusted := ReadableClones in: path named: clones]
     ]
     options := self.spec optionsWith: (self.secrets at: #values ifAbsent: [#{}])
+    self.spec isInSandbox ifTrue: [
+      (self sandboxed: config env: options env in: path) match: [
+        Result ok: made -> [
+          {all, env} := made
+          config := all
+          options := options withEnv: env
+        ] value;
+        Result error: why -> [^self lacks: why doing: "preparing the sandbox" retryable: true] value
+      ]
+    ]
+    // Only now, as the time to open the session counts from here, and a copy can take longer.
+    self tell: {#workspace, path}
     (HarnessPermission isSandboxed: self.spec harnessType permission: self.spec permission)
       ifTrue: [
         home := CodexHome of: self.spec codexName in: self.spec absoluteRoot
@@ -368,6 +379,38 @@ typed Server subclass: RunAttempt
     ]
     self warn: "the agent gets none of Willow's own tools, as their directory could not be made"
     nil
+
+  /// `config` and `env` for an agent whose commands run in the sandbox, with the workspace `path`.
+  sandboxed: config :: Dictionary
+      env: env :: Dictionary(String, String)
+      in: path :: String -> Result(Tuple, String) =>
+    dir := self.spec gitDir
+    identity := dir isNil
+      ifTrue: [Result ok: nil]
+      ifFalse: [GitIdentity writeIn: (File absolutePath: dir) unwrap]
+    identity isError ifTrue: [^Result error: identity error]
+    file := identity unwrap
+    own := env merge: SandboxRules environment
+    all := file isNil ifTrue: [own] ifFalse: [own at: GitIdentity variable put: file]
+    template := all at: "GIT_TEMPLATE_DIR" ifAbsent: [nil]
+    open := #(file ifNil: [""], template ifNil: [""]) reject: [:each :: String | each isEmpty]
+    names := LocalRunner gitEnvNames ++ SandboxRules passedNames
+    place := self.spec copyPath
+    copied := place isNil
+      ifTrue: [Result ok: nil]
+      ifFalse: [WorkspaceCopy of: path at: place timeout: self.spec setupTimeoutMs]
+    copied isError ifTrue: [^Result error: copied error]
+    Result ok: {
+      SandboxRules
+        config: config
+        permission: self.spec permission
+        closed: self.spec closed
+        open: open
+        kept: #("{path}/{WorkspaceSkills plugin}")
+        copy: place
+        variables: (names select: [:name | all includesKey: name]),
+      all
+    }
 
   /// The directory in which Claude Code is given its MCP servers, or nil if the spec names none.
   placeForServers -> Result(String | Nil, Exception) =>
@@ -1244,9 +1287,21 @@ typed Server subclass: RunAttempt
       _ -> false
     ]
 
+  /// Whether the agent was not started, or stopped, because its sandbox can't be had as it was
+  /// asked for. It may not run without, and a new try would end the same.
+  isWithoutSandbox: e :: Object -> Boolean =>
+    self.spec isInSandbox ifFalse: [^false]
+    e match: [
+      a :: AgentError -> SandboxRules isFault: a;
+      _ -> false
+    ]
+
   failBackend: e :: Object doing: what :: String -> Nil =>
     (self isSessionGone: e) ifTrue: [^self sessionGone: e doing: what]
     (self isUnsafe: e) ifTrue: [^self lacks: (self describe: e) doing: what retryable: false]
+    (self isWithoutSandbox: e) ifTrue: [
+      ^self lacks: (SandboxRules whyNoAgent: (self describe: e)) doing: what retryable: false
+    ]
     (AgentSignIn isMissingIn: e harness: self.spec harnessType)
       ifTrue: [^self signedOut: e doing: what]
     note := MissingProgram noteFor: e

@@ -1,0 +1,179 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// DuoFlows — starts GitLab's Developer flow in one project, asks how a session of it stands and
+/// sends a message to one.
+///
+/// The flow writes code on GitLab's side, for the person whose `token` it is, and that costs GitLab
+/// Credits. Nothing here merges, approves or cancels: GitLab documents no way to cancel a session
+/// but the button on its page. The design is in `docs/duo-developer-flow.md`.
+typed Value subclass: DuoFlows
+  field: hub :: GitLab
+  /// The whole path of the project.
+  field: repository :: String
+  field: token :: String
+
+  class flow -> String => "developer/v1"
+
+  /// What the flow may use: files, reading and writing in GitLab, commands and git. Not 6, the
+  /// tools of MCP servers.
+  class privileges -> List(Integer) => #(1, 2, 3, 4, 5)
+
+  /// GitLab takes no longer message for a session.
+  class longestMessage -> Integer => 2000
+
+  /// A key that ends within so many days gets a warning.
+  class warnsBefore -> Integer => 14
+
+  class workflows -> String => "/ai/duo_workflows/workflows"
+
+  /// `more` is the field that is an experiment, or "".
+  class question: more :: String -> String =>
+    "query($id: AiDuoWorkflowsWorkflowID!) \{ duoWorkflowWorkflows(workflowId: $id) \{ nodes \{ status goal {more} mergeRequestLinks \{ nodes \{ linkType mergeRequest \{ iid project \{ fullPath } } } } } } }"
+
+  /// The page of a session, with the button that cancels it.
+  pageOf: number :: Integer -> String => "{self sessionsPage}/{number}"
+
+  sessionsPage -> String =>
+    "{self.hub url}/{self.repository}/-/automate/agent-sessions"
+
+  /// Starts a session. `goal` is sent whole: if GitLab finds it too long, it refuses it. Note that
+  /// you are about to call this before you do, since each start costs.
+  start: goal :: String -> DuoReply =>
+    // The page of the API has the number of the project here.
+    id := self project match: [
+      Result ok: project -> (ForgeJson at: #("id") in: project) match: [
+        n :: Integer -> n;
+        _ -> ^DuoReply new: #{#kind => #refused, #why => "GitLab doesn't say the project's number"}
+      ];
+      // Nothing has begun yet, whatever the error was.
+      Result error: e -> [
+        kind := e kind =:= #argument_error ifTrue: [#refused] ifFalse: [#later]
+        ^DuoReply new: #{#kind => kind, #why => (e hint ifNil: [e message])}
+      ] value
+    ]
+    body := #{
+      "project_id" => id asString,
+      "goal" => goal,
+      "workflow_definition" => DuoFlows flow,
+      "start_workflow" => true,
+      "allow_agent_to_request_user" => false,
+      "agent_privileges" => DuoFlows privileges
+    }
+    (self post: DuoFlows workflows body: body) match: [
+      Result error: e -> DuoReply from: e;
+      Result ok: made -> (ForgeJson at: #("id") in: made) match: [
+        n :: Integer when: [n > 0] -> DuoReply done: n;
+        _ -> DuoReply new: #{#why => "GitLab's answer has no number of a session"}
+      ]
+    ]
+
+  /// Sends `text` to a session whose round is over, which begins the next one. GitLab calls this
+  /// call an experiment.
+  tell: number :: Integer text: text :: String -> DuoReply =>
+    text size > DuoFlows longestMessage ifTrue: [
+      ^DuoReply new: #{
+        #kind => #refused,
+        #number => number,
+        #why => "GitLab takes at most {DuoFlows longestMessage} characters in a message, and this one has {text size}"
+      }
+    ]
+    body := #{"human_approval" => false, "human_message" => text}
+    (self post: "{DuoFlows workflows}/{number}/resume" body: body) match: [
+      Result error: e -> (DuoReply from: e) withNumber: number;
+      Result ok: _ -> DuoReply done: number
+    ]
+
+  /// How the session `number` stands, or nil if this token doesn't see it. Only reads.
+  sessionAt: number :: Integer -> Result(DuoSession | Nil, Exception) =>
+    asked := (self ask: number with: "failureCategory") match: [
+      // The server may not have that field.
+      Result error: e ->
+        e kind =:= #argument_error ifTrue: [self ask: number with: ""] ifFalse: [Result error: e];
+      other -> other
+    ]
+    asked match: [
+      Result error: e -> Result error: e;
+      Result ok: data -> [
+        nodes := ForgeJson listAt: #("duoWorkflowWorkflows", "nodes") in: data
+        nodes isEmpty ifTrue: [Result ok: nil] ifFalse: [self session: number from: nodes first]
+      ] value
+    ]
+
+  ask: number :: Integer with: more :: String -> Result(Dictionary, Exception) =>
+    ForgeApi gitLab: "{self.hub url}/api"
+      |> query: (DuoFlows question: more)
+         with: #{"id" => "gid://gitlab/Ai::DuoWorkflows::Workflow/{number}"}
+         token: self.token
+
+  session: number :: Integer from: node :: JsonValue -> Result(DuoSession, Exception) =>
+    status := (ForgeJson text: "status" in: node) lowercase
+    status isEmpty ifTrue: [^self.hub api unreadable]
+    // Another kind of link is to a merge request that the session was started from.
+    made := ForgeJson listAt: #("mergeRequestLinks", "nodes") in: node
+      |> select: [:l :: JsonValue | (ForgeJson text: "linkType" in: l) lowercase =:= "created"]
+    numbers := made collect: [:l :: JsonValue | self numberIn: l]
+    Result ok: (DuoSession new: #{
+      #number => number,
+      #stand => (DuoSession standOf: status),
+      #status => status,
+      #failure => (ForgeJson text: "failureCategory" in: node) lowercase,
+      #goal => (ForgeJson text: "goal" in: node),
+      #pulls => (numbers reject: [:n :: Integer | n =:= 0]) unique,
+      #hasForeign => (numbers includes: 0)
+    }
+    )
+
+  /// Of the merge request that `link` names, or 0 if it isn't one of this project.
+  numberIn: link :: JsonValue -> Integer =>
+    path := (ForgeJson at: #("mergeRequest", "project", "fullPath") in: link) match: [
+      s :: String -> s;
+      _ -> ""
+    ]
+    path lowercase =:= self.repository lowercase ifFalse: [^0]
+    // GraphQL has it as a text.
+    (ForgeJson at: #("mergeRequest", "iid") in: link) match: [
+      s :: String -> (s matchesRegex: "^[1-9][0-9]\{0,11}\\z") ifTrue: [s asInteger] ifFalse: [0];
+      n :: Integer when: [n > 0] -> n;
+      _ -> 0
+    ]
+
+  /// Whose the token is, and whether the default branch is out of a flow's reach. Only reads.
+  access -> Result(DuoAccess, Exception) =>
+    Result tryDo: [
+      account := (self.hub accountOf: self.token in: self.repository) unwrap
+      problem := account isPerson
+        ifTrue: [account problem]
+        ifFalse: ["{account login} is not the account of a person, and a flow acts for a person"]
+      problem isNil
+        ifTrue: [
+          DuoAccess new: #{#login => account login, #danger => self danger, #ends => self endsSoon}
+        ]
+        ifFalse: [DuoAccess new: #{#login => account login, #problem => problem}]
+    ]
+
+  /// A flow can do what a Developer can. A rule for one user or group isn't in these fields.
+  danger -> String | Nil =>
+    branch := ForgeJson text: "default_branch" in: self project unwrap
+    branch isEmpty ifTrue: [^"the project has no default branch"]
+    path := "{self.hub projectAt: self.repository}/repository/branches/{branch urlEncoded}"
+    found := (self.hub api ask: #get path: path body: "" token: self.token) unwrap
+    isClosed := [:key :: String | (ForgeJson at: #(key) in: found) =:= false]
+    (ForgeJson at: #("protected") in: found) =:= true ifFalse: [^"{branch} is not protected"]
+    (isClosed value: "developers_can_push") ifFalse: [^"a Developer may push to {branch}"]
+    (isClosed value: "developers_can_merge") ifFalse: [^"a Developer may merge into {branch}"]
+    nil
+
+  endsSoon -> String =>
+    path := "/personal_access_tokens/self"
+    said := (self.hub api ask: #get path: path body: "" token: self.token) unwrap
+    day := ForgeJson text: "expires_at" in: said
+    ends := [(DateTime fromString: "{day}T00:00:00Z") asTimestamp] on: Error do: [:_ | ^""]
+    left := ends - (Time nowMs div: 1000)
+    left < (DuoFlows warnsBefore * 86400) ifTrue: [day] ifFalse: [""]
+
+  project -> Result(JsonValue, Exception) =>
+    self.hub api ask: #get path: (self.hub projectAt: self.repository) body: "" token: self.token
+
+  post: path :: String body: body :: Dictionary -> Result(JsonValue, Exception) =>
+    self.hub api ask: #post path: path body: (Json generate: body) token: self.token

@@ -241,6 +241,7 @@ just test
 just check-cli      # the command in cli/, with its tests and against a real service
 just kill-rounds    # kills a real service with kill -9 at random moments; about a minute
 just check-permissions    # tries to get past the permissions, with the real CLIs
+just check-sandbox        # tries to get out of the sandbox, with the real Claude Code
 just check-mcp-servers    # sees that the real CLIs get a worker's MCP servers
 ```
 
@@ -1037,6 +1038,9 @@ reason, word for word. *Send back to a stage* on its [page](#the-dashboard) and 
 
 A reason can have 8 KiB.
 
+If a task is stuck after your answer about a merge has sent it back, the inbox has *Back to the question* beside *Try again*. Nothing is changed then, and
+you are asked about the merge again.
+
 ### Looking back at finished tasks
 
 `willow review` reads the full logs of the last ten finished tasks and says what cost the most and what they have in common. `willow review --since 7d`
@@ -1458,7 +1462,7 @@ workers:
 ```
 
 A list of `tools` can stand next to `level`; see **MCP tools** below. So can `commandMinutes`;
-see **Long commands**, and `readGit`; see **Reading git**.
+see **Long commands**, `readGit`; see **Reading git**, and `sandbox`; see [Commands in a sandbox](#commands-in-a-sandbox).
 
 | Level | What the agent may do |
 |---|---|
@@ -1476,7 +1480,8 @@ the `Justfile` or a test and then run it. That code has all the rights of the
 service's user: the network, and files outside the working copy too. The same goes for
 the tests of a repository that you don't trust, even if the agent changes nothing.
 Against that, run the service in a container, or under a user of its own that has
-only what the agents need.
+only what the agents need. With Claude Code, [a sandbox](#commands-in-a-sandbox) keeps the agent's commands away from
+your files and the network.
 
 - **An agent with a shell can read whatever the service's user can read**, such as
   SSH keys and other logins. It can also send that elsewhere, change this file for
@@ -1568,6 +1573,59 @@ only what the agents need.
   command and the line that would allow it, but only if the agent's own words name it or say that something isn't allowed: no record tells why.
   The list has the line for each kind of command. If an agent said that it needed one, *Needed, but not allowed* stands below the stages, and in the inbox
   at the question of that stage, also when the stage is done.
+
+#### Commands in a sandbox
+
+Without a list of commands: an agent of Claude Code can run any command, in any form, and the system keeps the command
+inside the task's working copy. It's off until you switch it on, for one worker or for all:
+
+```yaml
+workers:
+  coder:
+    level: edit
+    sandbox: true
+sandbox:                     # may be left out
+  hosts: [registry.npmjs.org, "*.pythonhosted.org"]
+  reads: [~/.cargo]
+  closed: [/srv/other-app]
+  variables: [CARGO_HOME]
+```
+
+Restart the service after a change. `sandbox: true` below `default` is for each worker that doesn't say otherwise. `forAll: true` below
+`sandbox:` is for every worker that has no `sandbox: false` and not the level `all`.
+
+**It needs** Linux with `bwrap` (the package `bubblewrap`) and `socat`, or a Mac, and Claude Code 2.1.345 or later. Ubuntu 24.04 also needs
+a profile, see [Commands in a sandbox](docs/server.md#commands-in-a-sandbox) in the guide. **If the sandbox can't start, no agent of that worker starts without it.** The task waits for you, and says why.
+It has been tried on Linux, and not yet with Willow on a Mac.
+
+| | What a command can do |
+|---|---|
+| Files | Read the task's working copy, the places in `reads`, and **everything else on this machine that the service's user can read, but for what is closed.** Closed are your home directory, Willow with its files, the definition, the permissions file, what other tasks have, `/tmp`, some places of the system with keys, and what you list in `closed`. |
+| Writing | With `edit` and `commands`: in the working copy and in a directory for temporary files. With `read`: in a copy of the working copy, and in the directory for temporary files. |
+| Network | Reach the names in `hosts`, and nothing if there are none. Not this machine either, so not Willow's pages. |
+| Variables | See a few common ones such as `PATH` and `LANG`, and those in `variables`. No key of the service, and none that the definition gives the worker. |
+
+- **`edit` and `commands`** are the same for the agent. The `commands` that you list are then for the checks of the service. `all` has no sandbox, so `sandbox: true` with it is an error.
+- **`read`** can run builds and tests too, in a copy of the task's working copy in `<FACTORY_DATA>/copies`. Each agent gets a new one when it starts. It
+  is deleted when the agent is done, and nothing in it is used. It takes as much space as the working copy, unless the file system shares it, as btrfs, XFS and APFS do.
+  The agents that check a result or answer a question get none.
+- **Always refused:** `git push`, `gh pr merge` and `glab mr merge`, and the tools that fetch pages or search the web. A host that code is pushed to
+  can't be in `hosts`: not github.com, gitlab.com or those in `codeForges`. The service pushes, see [Pushing finished work](#pushing-finished-work).
+- **What is in `hosts` can also be sent to.** An agent that reads something hostile can put your code into a request to such a host. List
+  only what the work needs, and no host where anybody can store files.
+- **`reads`** opens directories in your home directory, such as those of a compiler. Known places with keys or logins, such as `~/.ssh`, are refused,
+  and stay closed inside of what you open, such as `~/.cargo/credentials.toml`. A directory that many programs share, such as `~/.config`, can't be opened as a whole. No list knows every program, so look into what you open.
+- **`closed`** is for what else on this machine agents shouldn't read, outside of the home directory: the files of another app, or a disk with backups.
+- **Downloaded packages** aren't there for a build that needs your home directory. Let a setup command of the definition fetch them into the working copy, or list their place in `reads`.
+- **Commits** have the name and the address from your `~/.gitconfig`. Nothing else of that file is passed on, but for filters such as those of git-lfs, which agents can read, so write no key into one.
+- **Not in the sandbox:** the exit checks, the setup commands, the MCP servers and the hooks of plugins. **An exit check runs what the agent
+  wrote, with all the rights of the service's user.** So the sandbox alone doesn't protect you against a hostile repository. For that, run the service under a user of its own.
+- **No notes for the next session:** Claude Code's automatic memory is off for an agent in the sandbox, as it writes that outside of it.
+- **A name in `hosts` is trusted.** Data can be sent there too, and it is up to that host where its name and its answers lead.
+- **Codex** has a sandbox of its own, see [Codex](#codex). Nothing of this changes it, nor GitLab Duo. It can't be combined with `containers`.
+- **An older build** doesn't know `sandbox` and doesn't start with it. Take it out before you go back.
+
+`just check-sandbox` tries to get out of it with the Claude Code that you have, without signing in and without cost. It takes about four minutes.
 
 #### What the definition may use
 
@@ -1669,7 +1727,8 @@ workers:
 **Let such agents run the checks too:** list `just test`, or whatever the exit checks run. A planner that can't run them can't tell what fails before the
 work begins, and a reviewer has to believe what it is told. What it means: the checks run the code of the repository, with all the rights
 of the service's user. So an agent that only reads can then write files after all, through a test that does. If the repository or its
-contributors aren't trusted, leave the entry out, or run the agents in containers.
+contributors aren't trusted, leave the entry out, or run the agents in containers. With [the sandbox](#commands-in-a-sandbox) such an agent runs them without an
+entry, in a copy.
 
 With Claude Code, the agent and its subagents have no tools that write files, a redirection to
 a file is refused, and so is each command that Claude Code doesn't know to only read. With Codex
@@ -2503,6 +2562,10 @@ push:
    only, or a fine-grained token, see below.
 5. **`willow check`** says whose key it is, whether that is a person, and whether they may ask in this project.
 
+With `personToken` instead of `requestReviewWith` the key is for all that GitLab does only for a person: these reviews, and later code that GitLab Duo writes. One key is then enough, also for
+several projects, and it may be the `token` of another one. If both are there, `requestReviewWith` asks for the reviews. `developerFlow: allow` is for that code. No stage can use it yet; `willow check` says
+already whether the key and the project are fit for it.
+
 - **What it does with it:** it asks GitLab whose key it is, and writes the comment `/request_review @GitLabDuo` on the task's merge request, once the pipeline of a commit has passed. The comment
   carries your name. For each commit it asks at most twice, and not while a review is under way or if one of the commit is there.
 - **Who pays:** GitLab [bills the review to the person who asks](https://docs.gitlab.com/user/duo_agent_platform/flows/foundational_flows/code_review/), so to you.
@@ -3083,7 +3146,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `POST /api/tasks/<task>/answer` | `{"gate": "signoff", "event": 8, "answer": "approved"}`; `event` is in the task's `gate` and says which question this answers; `answers` there are those that the definition names, and with `isMerge` only the merge is a yes. If the question is about a merge, `stands` says how each pull request stood when Willow last looked: `commit`, `base`, `conflict`, the checks (`passed`, `failed`, `open`, `allowedToFail`), the reviews (`threads`, `changesBy`, `asked`), what the code host still `wants`, and `at`. What could not be read is null, and `why` says why. `merge` has what the page shows for it: the heading, the main button with its answer or addresses, and the state in words. `ends` names the answers that end the task or throw its work away: `yes`, or `maybe` if an agent decides that. The page asks once more before one of them; this address doesn't. A question where the gate asks for a decision is no answer: the status is 409 and the error's `code` is `question`, but it was asked, and `question` is its number as after `ask` |
 | `POST /api/tasks/<task>/ask` | `{"text": "What is left?"}` [asks something about it](#asking-about-a-task). `question` in the answer is a number; the one of the task's `questions` with that `event` gets the `answer` and the `state` `answered` or `failed` |
 | `POST /api/tasks/<task>/stop` | `{}` [pauses it after its stage](#pausing-after-a-stage); `stops` in the answer says after what. `{"now": true}` [ends what runs](#pausing-at-once) and pauses it there. `{"withdraw": true}` takes that back. The task's `stop` is `asked`, `reached` once it stops and needs you for that, or null |
-| `POST /api/tasks/<task>/back` | `{"to": "build", "reason": "The dates are wrong."}` [sends a stuck or paused task back](#going-back-to-a-stage) to one of the stages in its `backTo` |
+| `POST /api/tasks/<task>/back` | `{"to": "build", "reason": "The dates are wrong."}` [sends a stuck or paused task back](#going-back-to-a-stage) to one of the stages in its `backTo`. `questionStage` is the one of them whose question sent the work back, or null |
 | `POST /api/tasks/<task>/tell` | `{"text": "Keep the old column."}` [tells it something](#telling-a-task-something); `counts` in the answer says from when that counts |
 | `GET /api/automations` | the automations of the definition, each with `state`, `next`, `last` and a `text` |
 | `POST /api/automations/weekly-review/run` | starts a run now and answers its `id`; also `off` and `on` |
