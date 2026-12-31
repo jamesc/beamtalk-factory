@@ -40,6 +40,8 @@ typed Value subclass: PullVisit
   field: handed :: Dictionary(String, String) = #{}
   /// What agents have said about review threads; see `ThreadCare`.
   field: said :: Dictionary(String, Dictionary) = #{}
+  /// The threads that have their answer and are not resolved yet; see `ThreadCare`.
+  field: closing :: List(String) = #()
   field: since :: Integer = 0
   /// How long to wait for a first check, before it counts as having none.
   field: settleMs :: Integer = 600000
@@ -212,6 +214,10 @@ typed Value subclass: PullVisit
     waited := verdict review match: [
       w :: ReviewWait -> after withPull: (after pull withReview: w);
       _ -> after
+    ]
+    waited := verdict closing match: [
+      keys :: List -> waited withClosing: keys;
+      _ -> waited
     ]
     verdict result =:= #draft ifFalse: [^{verdict, waited}]
     after markReady: verdict token: token
@@ -595,9 +601,19 @@ typed Value subclass: PullVisit
       |> take: PullVisit maxThreads
     (failed isEmpty and: [threads isEmpty and: [reviews isEmpty and: [gap isEmpty]]]) ifTrue: [
       others := heard reviews reject: [:r :: PullComment | self isOneOf: askers login: r author]
-      left := self leftOf: (heard withReviews: others) at: found commit token: token
+      {left, unresolved} := self leftOf: (heard withReviews: others) at: found commit token: token
+      closing := unresolved collect: [:pair :: Tuple |
+        {key, _} := pair
+        key
+      ]
       anew := askers isEmpty ifTrue: [nil] ifFalse: [self awaitAgain: askers at: found token: token]
-      anew isNil ifFalse: [^anew withLeftOut: leftOut |> withAdvice: advice]
+      anew isNil ifFalse: [^anew withLeftOut: leftOut |> withAdvice: advice |> withClosing: closing]
+      (left isNil and: [unresolved isNotEmpty]) ifTrue: [
+        ^self waiting: (self aboutUnresolved: unresolved)
+          |> withLeftOut: leftOut
+          |> withAdvice: advice
+          |> withClosing: closing
+      ]
       (left isNil and: [self.isPart not and: [self isToUpdate: found]])
         ifTrue: [^self behind: found]
       lacking := (left isNil and: [named notNil])
@@ -613,7 +629,11 @@ typed Value subclass: PullVisit
           ifFalse: [self whoReviewed: found commit token: token]
         ^self green: who |> withLeftOut: leftOut |> withAdvice: advice
       ]
-      ^self waiting: left what |> withTurn: left |> withLeftOut: leftOut |> withAdvice: advice
+      ^self waiting: left what
+        |> withTurn: left
+        |> withLeftOut: leftOut
+        |> withAdvice: advice
+        |> withClosing: closing
     ]
     keys := (threads collect: [:t :: PullThread | self keyOf: t])
       ++ (reviews collect: [:r :: PullComment | self keyOfReview: r])
@@ -836,12 +856,34 @@ typed Value subclass: PullVisit
     {name, _} := key
     ((self.handed at: name ifAbsent: [""]) endsWith: " {commit}") not
 
-  /// What still stands in the way of green, although agents had all of it, or nil.
-  leftOf: heard :: PullTalk at: commit :: String token: token :: String -> PullTurn | Nil =>
-    care := ThreadCare push: self.push url: self.pull url said: self.said
+  /// What still stands in the way of green, although agents had all of it, or nil, and
+  /// `{key, exception}` of each thread that could not be resolved.
+  leftOf: heard :: PullTalk
+      at: commit :: String
+      token: token :: String -> Tuple(PullTurn | Nil, List(Tuple)) =>
+    care := ThreadCare new: #{
+      #push => self.push,
+      #url => self.pull url,
+      #said => self.said,
+      #closing => self.closing
+    }
     isNewer := [:t :: PullThread | self isAnswered: (self keyOf: t) at: commit]
-    open := heard threads reject: [:t :: PullThread | self.mayWrite and: [care see: t token: token]]
-    (open isEmpty and: [heard reviews isEmpty]) ifTrue: [^nil]
+    open :: List(PullThread) := #()
+    unresolved :: List(Tuple) := #()
+    refused :: List(PullThread) := #()
+    heard threads do: [:t :: PullThread |
+      seen := self.mayWrite ifTrue: [care see: t token: token] ifFalse: [#open]
+      seen match: [
+        #resolved -> nil;
+        #open -> open := open add: t;
+        e -> [
+          unresolved := unresolved add: {care keyOf: t, e}
+          // Trying again doesn't help then.
+          e kind =:= #argument_error ifTrue: [refused := refused add: t]
+        ] value
+      ]
+    ]
+    (open isEmpty and: [heard reviews isEmpty and: [refused isEmpty]]) ifTrue: [^{nil, unresolved}]
     newer := open select: isNewer
     declined := (open select: [:t :: PullThread | care isDeclined: t]) size
     changed := (open select: [:t :: PullThread | care isChanged: t]) size
@@ -850,7 +892,10 @@ typed Value subclass: PullVisit
     done := all size - again
     silent := (newer select: [:t :: PullThread | (care lastSaid: t) isNil]) size
     parts := #(
-      self aboutAnswered: done,
+      refused isEmpty ifTrue: [""] ifFalse: [self aboutRefused: unresolved],
+      self
+        aboutAnswered: done
+        isForPeople: (all anySatisfy: [:t :: PullThread | care isForPeople: t]),
       self aboutReopened: again,
       self aboutDeclined: declined,
       self aboutChanged: changed,
@@ -860,24 +905,40 @@ typed Value subclass: PullVisit
     )
       reject: [:p :: String | p isEmpty]
     url := self.pull url
-    places := (open take: PullVisit maxPlaces) collect: [:t :: PullThread |
+    places := ((refused ++ open) take: PullVisit maxPlaces) collect: [:t :: PullThread |
       at := t anchor isEmpty ifTrue: [url] ifFalse: ["{url}#{t anchor}"]
       t place isEmpty ifTrue: [at] ifFalse: ["{t place}: {at}"]
     ]
     rest := (heard reviews isEmpty and: [open size <= PullVisit maxPlaces])
       ifTrue: [#()]
       ifFalse: [#(url)]
-    PullTurn what: (parts join: "; ") places: places ++ rest
+    {PullTurn what: (parts join: "; ") places: places ++ rest, unresolved}
+
+  /// The next look tries it again.
+  aboutUnresolved: all :: List(Tuple) -> String =>
+    {_, e} := all first
+    "{self count: all size of: "review comment"} could not be resolved on {self title} yet: {self reasonOf: e}"
+
+  aboutRefused: all :: List(Tuple) -> String =>
+    {_, _, them} := self wordsFor: all size
+    "{self aboutUnresolved: all}. Resolve {them} there"
+
+  reasonOf: e :: Exception -> String =>
+    PushOffer plain: (e hint ifNil: [e message])
 
   /// Of threads with a newer commit than the one that an agent got them for.
-  aboutAnswered: n :: Integer -> String =>
+  aboutAnswered: n :: Integer isForPeople: isForPeople :: Boolean -> String =>
     n =:= 0 ifTrue: [^""]
     {were, are, them} := self wordsFor: n
     // While a person is asked to merge, the permission changes nothing.
     more := self.mayWrite
       ifTrue: [
         self.push permission resolve
-          ifTrue: [". A person has written there, and only `resolvePeople: true` in your permissions file lets Willow do it"]
+          ifTrue: [
+            isForPeople
+              ifFalse: [""]
+              ifTrue: [". A person has written there, and only `resolvePeople: true` in your permissions file lets Willow do it"]
+          ]
           ifFalse: [", or allow it with `resolve: true` in your permissions file"]
       ]
       ifFalse: [", as the service resolves none while you are asked to merge"]
@@ -886,7 +947,7 @@ typed Value subclass: PullVisit
   aboutReopened: n :: Integer -> String =>
     n =:= 0 ifTrue: [^""]
     {_, are, them} := self wordsFor: n
-    "{self count: n of: "review comment"} {are} open again after an answer of the service; resolve {them} on {self title}, or write there what is missing"
+    "{self count: n of: "review comment"} {are} open though the service has written there that it resolves {them}: somebody has opened {them} again, or resolving failed. Resolve {them} on {self title}, or write there what is missing"
 
   aboutChanged: n :: Integer -> String =>
     n =:= 0 ifTrue: [^""]

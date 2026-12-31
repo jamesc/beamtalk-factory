@@ -14,14 +14,22 @@
 ///
 /// All of that needs `resolve` in the operator's permissions.
 ///
-/// **Limit.** The thread is read once more right before it is resolved. What comes in the moment
-/// after that is not seen.
+/// The answer comes first, as only it shows later that a thread was resolved before somebody opened
+/// it again. If the host then doesn't resolve it, the next look tries that once more, without a
+/// second answer. That is known only as long as the service runs: after a restart the thread
+/// looks like one that is open again, and is left to a person.
+///
+/// **Limits.** The thread is read once more right before it is resolved. What comes in the moment
+/// after that is not seen. If the host resolves it but its answer is lost, and somebody opens it
+/// again before the next look, that look resolves it once more.
 typed Value subclass: ThreadCare
   field: push :: PushStep
   /// The address of the pull request.
   field: url :: String
   /// By the key of the thread, what an agent said last.
   field: said :: Dictionary(String, Dictionary) = #{}
+  /// The threads that have their answer and that the host has not resolved yet, by `keyOf:`.
+  field: closing :: List(String) = #()
 
   class harmless: text :: String -> String =>
     // It isn't seen, and ends a name or an address.
@@ -68,7 +76,14 @@ typed Value subclass: ThreadCare
     record := self recordOf: t
     record notNil and: [(record at: "is") =/= "done"]
 
-  isReopened: t :: PullThread -> Boolean => t closed includes: t last
+  keyOf: t :: PullThread -> String => "{t id} {t last}"
+
+  isReopened: t :: PullThread -> Boolean =>
+    (t closed includes: t last) and: [(self.closing includes: (self keyOf: t)) not]
+
+  /// Whether it stays open for the person who has written there.
+  isForPeople: t :: PullThread -> Boolean =>
+    t isWhole and: [(self mayResolve: t) not]
 
   mayResolve: t :: PullThread -> Boolean =>
     t isWhole and: [
@@ -77,19 +92,27 @@ typed Value subclass: ThreadCare
 
   // --- What it does ---
 
-  /// Answers `t`, and resolves it if that is right. Answers whether it is resolved.
-  see: t :: PullThread token: token :: String -> Boolean =>
-    self.push permission resolve ifFalse: [^false]
-    record := (self recordOf: t) ifNil: [^false]
-    ((self isDone: t) or: [self isDeclined: t]) ifFalse: [^false]
-    (self isReopened: t) ifTrue: [^false]
+  /// Answers `t`, and resolves it if that is right. Answers `#resolved`, `#open`, or an exception
+  /// if it has its answer and could not be resolved.
+  see: t :: PullThread token: token :: String -> Symbol | Exception =>
+    self.push permission resolve ifFalse: [^#open]
+    record := (self recordOf: t) ifNil: [^#open]
+    ((self isDone: t) or: [self isDeclined: t]) ifFalse: [^#open]
+    (self isReopened: t) ifTrue: [^#open]
     closes := (self isDone: t) and: [self mayResolve: t]
-    (closes not and: [t answered includes: t last]) ifTrue: [^false]
-    text := self textOf: record for: t closes: closes token: token
-    // First, so that one which is opened again can be told from one that never was resolved.
-    (self.push forge answer: t saying: text token: token) unwrap
-    (closes and: [self isStill: t token: token]) ifFalse: [^false]
-    (self.push forge resolve: t token: token) unwrap
+    (closes not and: [t answered includes: t last]) ifTrue: [^#open]
+    (closes and: [self.closing includes: (self keyOf: t)]) ifFalse: [
+      text := self textOf: record for: t closes: closes token: token
+      (self.push forge answer: t saying: text token: token) unwrap
+    ]
+    closes ifFalse: [^#open]
+    (Result tryDo: [
+      (self isStill: t token: token) and: [(self.push forge resolve: t token: token) unwrap]
+    ]
+    ) match: [
+      Result ok: isResolved -> isResolved ifTrue: [#resolved] ifFalse: [#open];
+      Result error: e -> e
+    ]
 
   isStill: t :: PullThread token: token :: String -> Boolean =>
     talk := (self.push forge talkAt: self.url token: token) unwrap
