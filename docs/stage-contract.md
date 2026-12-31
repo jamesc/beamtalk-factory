@@ -40,6 +40,7 @@ the accepted results of earlier stages, quoted.
 | `verdict` | every stage | the stage allows it |
 | `questions`, each with `suggest` | every stage | there is one if the verdict leads to a gate, and none otherwise |
 | `needs` | the verdict `stuck` | it says something. Nothing else in this table is asked of `stuck` |
+| `title`: one line of at most 70 characters | `gives: task` | nothing. Without one, the first sentence of `task` is the title. A longer one is shortened after a word |
 | `task`, and the proposal for the issue | `gives: task` | there is text |
 | `doneBy`: a commit or a pull request | `gives: task`, if the verdict leads straight to `end` | the commit is in the default branch, or the pull request is open or merged |
 | `duplicateOf` | `gives: task`, if it is one | that issue exists and is open |

@@ -777,7 +777,7 @@ line with the stage and the agent begins the next part. When a stage has ended, 
 ### What is kept of an agent's work
 
 For each try of a stage the service writes down what its agent did, the *session*, in the same form for Claude Code and Codex, also if it works in a container.
-Each session has a page. To open it, click a stage in the bar, *Open the session of …* on the page of the task (also below a result in *What happened*),
+Each session has a page. To open it, click a stage in the bar, *The coder's session* on the page of the task (*Session* below a result in *What happened*),
 or the agent in the full log. If one agent did several stages in one session, they are on one page, and each stage links to its prompt.
 
 - **On the page** you see messages with their headings, lists, tables and code, each command with the first and last lines of its output, a change in colour, the calls that were
@@ -2769,7 +2769,7 @@ whether the token can read and write there.
 ##### What Willow writes to work items
 
 - **A work item for a task that has none.** If you start a task with text alone, Willow creates a work item once the first stage is done and the task has more work to do.
-  Title and description are what that stage says is asked for, or else your text; with `create: ask` you see both first. If the stage names an open work item of the project that asks for the same, the task takes that one.
+  Title and description are what that stage says is asked for, or else your text. The title is one line of at most 70 characters, unless you began your text with `Title:` and your own. With `create: ask` you see both first. If the stage names an open work item of the project that asks for the same, the task takes that one.
   From then on the task is about it. A task gets no work item if its text names one, a merge request or a Linear issue, if it ends with its first stage, or if an automation or a mission started it.
 - **Only one**, also after a restart or if GitLab's answer got lost: the description has a mark that isn't shown, and Willow looks for it before it creates one.
 - **The plan**, once you have approved it, with what you said about it. Only a stage whose result is a plan counts (`checkAs: plan`), with an approval on it or on the stage around it.
@@ -3290,13 +3290,14 @@ then, your words are above the next one, never in its field.
   do, where the factory knows it. There is nothing to answer: an item goes away by itself once that is fixed.
 
 **Tasks** has all tasks and missions in groups: *Needs you*, *No status* (the service doesn't answer
-for them), *In progress*, *Waiting* (for another task, a free slot or tokens) and *Finished*. Each says how far it is. A task
+for them), *In progress*, *Waiting* (for another task, a free place or tokens) and *Finished*. Each says how far it is. A task
 from before there were numbers has the end of its id there, and all of it on its own page. The form
 that starts a task is there too.
 
 **What a task is about** stands beside its number on every page, in `willow status` and in the JSON API
 (`title`, `issues`, `summary`). If its text only names an issue of Linear, such as `Do BT-12`, that is the title of the issue, with
-its name as a link. A task with words of its own keeps them, with the title of the issue below. The page of the
+its name as a link. A task with words of its own keeps them, with the title of the issue below. If they begin with a long
+sentence, the task gets the short title that its first stage gives it. To choose the title yourself, begin with a short line, or with `Title:`. The page of the
 task also has a summary: what the first stage understood, and until then how the description of the issue begins. The service reads the issue soon after
 the start, with the key that the operator's permissions name for the tracker. The task never waits for that, and no agent is asked. A definition without
 a worker that writes to the tracker has no titles.
@@ -3366,15 +3367,15 @@ to the inbox, what goes on [right now](#the-log-on-the-page-of-a-task), and what
 new block (`2nd time`). Then comes who: the agent of the stage by its name, the foreman (the agent that checks results and picks the next stage), the service, you or
 the person's name, and GitHub or GitLab. Then what they did, and when. A result that is
 [checked](#a-result-for-each-stage-checked-by-the-foreman) comes first, also one that was sent back, and what was
-found about it stands below it. `Accepted` can be opened for the reason. Checks that follow each other share a line, which counts up while they run. Beside it are the pull request, the branch, what it starts after, what waits for it, its
-tokens, and the *Time in each stage*, by the clock: the total, and the longest of checks, waiting for you,
-waiting for the pull request and other waiting, if it is much. The full log has all of them in a table, with the agent's part, how many times the task came to the stage, and the sum.
+found about it stands below it. `Accepted` can be opened for the reason. Checks that follow each other share a line, which counts up while they run. Beside it, in *Details*, are first the status, with what the task waits for and since when, then the issue, the plan,
+the pull request, the branch, what it starts after, what waits for it, its *Time* by the clock and its *Tokens*. *Time* is the whole, and for each stage
+how long it took and the longest of checks, waiting for you, waiting for the pull request and other waiting, if it is much. The full log has all of them in a table, with the agent's part, how many times the task came to the stage, and the sum.
 `willow status <task>` and the JSON (`times`, `time`) have it too. If an older build didn't record how long a task was stuck, it says *unknown*. Below a check that did not pass are the last lines that it printed, and a link to all that the
 full log has of it, the last 10,000 characters. All of the page comes from the full log and costs no step of an agent. *Full log and
 tokens* leads to all that is recorded. Turns in which an agent chose the way on count as
 `(routing)` there, not for a stage, what the foreman used to check results as `(checks)`, and answers to questions about the
 task as `(questions)`. If an agent program didn't report on a step, the count says `at least`.
-Claude Code also says what its steps cost, by its own estimate, and that is shown as *Cost (estimate)*. With a subscription nobody bills it.
+Claude Code also says what its steps cost, by its own estimate, and that stands below the tokens, as *about $1.01*. With a subscription nobody bills it.
 The factory has no prices of its own, and no limit is about money.
 
 **The box of a task that is stuck or paused** says what is wrong, whose turn it is and what to do next, with the last 6 lines of the check
