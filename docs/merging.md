@@ -84,6 +84,8 @@ does. In its place:
    it hasn't looked at the jobs of that commit. A point that you have let the plan leave out doesn't count.
 9. **Before the order it is written down** which commit is merged and why. A wish to stop that comes before the order holds.
 
+The question says which of these is the reason (*You are asked because …*), on the page, in *What happened*, in the log and in `willow status`. `willow check` says before any task whether the definition can do without a person at all, for each repository with `merge` (`MergeOutlook`).
+
 What isn't certain is a reason to ask, and so is something that doesn't end within 30 minutes. A fault that may go away is tried again.
 
 | Who | What they could try | What stops it | What is left |

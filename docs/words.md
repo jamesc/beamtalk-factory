@@ -31,10 +31,10 @@ them, so that you find one from the other.
 | work item | an issue on GitLab, as GitLab calls it, written `#58`, see *Links*. *Issue* alone is one in Linear or on GitHub | `items`, `issue` |
 | issue on GitHub | an entry on GitHub that a task is about, written `#12`, or `acme/shop#12` where several repositories can be meant. A pull request there is written `#35` too, and the label before it says which it is | `items`, `issue` |
 | plan | what a stage with `checkAs: plan` hands over. In *Details* it is *not approved yet*, *waits for your yes*, *waits for your answer*, *approved*, *approved without a person* with the reason, *not approved*, or *replaced* once a newer one is approved. *Skipped* if the task left it out | `checkAs: plan` |
-| saves the plan | what Willow does with an approved plan at the work item: in GitLab's own field for an agent's plan, or as a comment | `plan` below `issues` |
+| saves the plan | what Willow does with an approved plan at the work item or issue: in GitLab's own field for an agent's plan, or as a comment | `plan` below `issues` |
 | status of an issue on GitHub | GitHub's own status, or else only *open* and *closed* | |
 | status of a work item | GitLab's own status, or the label that stands for it, or else only *open* and *closed* | `status` below `labels` |
-| *has the status Planning now*, *is not set*, *leaves it alone for the rest of this task* | what came of the status that a stage gives the issue. Say *someone has changed*, as Willow doesn't know who | `status` of a stage, `StatusSet` |
+| *has the status Planning now*, *is not set*, *leaves it alone for the rest of this task*, *has the status Backlog again, as before this task* | what came of the status that a stage gives the issue. Say *someone has changed*, as Willow doesn't know who | `status` of a stage, `StatusSet` |
 | merge request | what GitLab calls a pull request, written `group/project!35` | `items`, `pull` |
 | *who may not write to the project* | somebody without the role Developer or a higher one there. Their comments are left out, and their other texts are marked | `about` |
 | priority | how urgent an issue is, by the tracker's own names: *Urgent*, *High*, *Medium*, *Low*, or *none* | `priority` |
@@ -70,6 +70,7 @@ them, so that you find one from the other.
 | draft, *mark as ready* | a pull request that isn't meant for a review yet, and what Willow does to change that | `draft: true` |
 | Willow merges | what Willow does with the pull request after your yes, if the permissions file lets it. Always say of which commit | `factory-merge`, `merge` |
 | merge without your yes, *without asking* | the same if nobody was asked. Say on what grounds | `withoutApproval`, `MergeDecided` |
+| *You are asked because …* | why Willow asks before a merge that it may do without your yes | `reason` in `GateOpened`, `withoutApproval` |
 | merge the main branch into the pull request | what Willow does itself if main has moved on and there is no conflict | `updateBranch` |
 | put on the merge train, *take off* | what Willow does instead of merging where a project on GitLab has merge trains; GitLab merges from there | `mergeTrain` |
 | time in each stage; *checks*, *needed you*, *pull request*, *other waiting* | how long a task was in it by the clock, and how much of that went where; the rest is the agent at work | from the times in the `journal` |
@@ -87,6 +88,7 @@ them, so that you find one from the other.
 | session | what one agent did in one try of a stage, kept on disk until the task is deleted. Not a *log*: that is only the full log | `sessions` |
 | conversation | what an agent remembers of its earlier tries. It can go on over several *sessions* | `session` on a stage, `resume` |
 | token limit; tokens | what may be used; what was used | `budget` |
+| new tasks; *paused*, *allowed* | whether tasks start by themselves: of automations, of missions, and those that other tasks start | `newTasks`, `starts.json` |
 | key | a token or password from a variable | `secrets` |
 | instruction | what you tell the agents of a task | `tell`, `instructions` |
 | the service | the program that runs the tasks | `factory` |
@@ -120,7 +122,8 @@ them, so that you find one from the other.
 | Open review comments | an agent got the review comments of its pull request, and only you can resolve them on GitHub. The task then continues automatically | `waiting`, with `pullTurn` |
 | Limit reached | it has used its tokens | `held`, with `budget` as `held` |
 | Working on it; *In progress* for the group | an agent or a check is running | `running` |
-| Waiting, and why | *Waiting for a free slot*, *Waiting for another check*, *Token limit reached, goes on in 3 h* | `waiting`, `queued` |
+| Waiting, and why | *Waiting for a free slot*, *Waiting for another check*, *Goes on in 3 h: token limit* | `waiting`, `queued` |
+| No new tasks, and why | no task starts by itself, for a reason such as *paused by ann* or *the token limit for all tasks is reached*. Open tasks continue, and a person can start one anyway | `newTasks` |
 | No status | the service doesn't answer for it | `silent` |
 | Being cancelled | | `cancelling` |
 | Done, Failed, Cancelled; *Finished* for the group | it is over. *Merged* in place of *Done* on Home if the service saw its pull request merged | `completed`, `failed`, `cancelled` |
@@ -151,6 +154,9 @@ check, a result with `returnsFindings`, and `not-pushed`, `declined`, `was-neede
 | Add tokens | raises the limit by the amount in the field | `willow retry --tokens` |
 | Start as a new task | the same text, from the first stage | `willow start` |
 | Start another one | starts a task though one with the same text is open | `willow start --again` |
+| Start it anyway | starts a task while there are no new tasks | `willow start --anyway` |
+| Pause new tasks | none starts by itself any more; open ones continue | `willow pause` |
+| Allow new tasks, *Allow in all factories* | ends that pause | `willow resume` |
 | Dismiss | takes a failed one off the inbox | `willow seen` |
 | Pause after this stage | | `willow stop` |
 | Look now | has the service look at the pull request or its pipeline at once, not at the next time that the page says | |
