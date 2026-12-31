@@ -692,6 +692,9 @@ is done, and the stages after it check the code in the task's working copy, as t
 - **Each session costs GitLab Credits,** billed to the person whose token it is. Willow can't see how much. It starts a second one only if you choose *Try again* after it has said that this starts one. That also holds if the service stopped while it asked, and if you
   send the task back while a session may still be running.
 - **After 45 minutes** the task needs you. *Try again* gives it 45 more. Willow can't cancel a session: do that on its page, which the task links.
+- **If GitLab Duo has a question,** the task asks you. It shows the last message of the session as text and links the session. Your answer goes to the session word for word, with at most 2,000 characters, and counts as a round. You can also answer
+  on GitLab and then choose *I have answered on GitLab*. If somebody has answered there already, Willow doesn't send yours, and the task's history says so. A plan or the use of a tool that GitLab Duo wants to have approved you approve on GitLab only. Willow asks
+  GitLab for sessions that don't ask, so this should be rare.
 - **Before Willow takes the code,** it looks whether the merge request is the one that this session made, is in this project, leads to the default branch, belongs to the person whose
   token it is, and has only commits by one other account that were committed for that person. If not, the task needs you. Names in commits can be faked, so this finds mistakes and not somebody who wants in.
 - **Commits of others:** if you or somebody else has added commits to the branch while GitLab Duo had the work, Willow names one and the last commit of the branch. *Try again* takes all of them up to that one. If more have come since, it asks again.
@@ -722,6 +725,8 @@ GitLab doesn't document this, and nobody has tried it yet. If it is otherwise, t
 | A session that is over without a merge request or a commit has not done the task | *Try again* looks once more before it starts a new one |
 | A session that is over takes a message, and adds to the same merge request | The task needs you, and *Try again* starts a new session |
 | Up to two minutes after a message GitLab may still say that the session is over, and after its end not yet show the new commit. Until then a new commit counts only if Willow has seen the session at work since | If it takes longer, the task says that there is no new commit. *Try again* looks once more first |
+| A session that waits for an answer takes it by the same call as other messages. GitLab describes this only for the tool `send_duo_session_input` of its MCP server, which has the same fields | GitLab refuses it, nothing is lost, and the task links the session, where you can answer |
+| The last message of such a session is its question. GitLab gives it as an experiment, since version 19.3 | The task shows another message, or says that it can't read the question. The session has all of them |
 | A new session can go on with a merge request that is there | If it opens another one or adds nothing, the task needs you |
 | GitLab Duo doesn't rewrite commits that are there | Willow takes nothing, and the task needs you |
 | Commits have the person as committer, by name or address, and one other account as author | Willow names the commit and takes nothing until you choose *Try again* |

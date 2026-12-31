@@ -9,7 +9,7 @@ type Decision =
 /// Where a walk is; `BlueprintWalk` says what each one means.
 type WalkPlace =
   | #start | #moving | #entering | #readying | #working | #asking | #mending | #heeding | #closing
-  | #worked | #judging | #done | #gate | #hearing | #offering | #finished | #foreign
+  | #worked | #judging | #done | #gate | #hearing | #offering | #replying | #finished | #foreign
 
 /// BlueprintWalk — where a task is in its blueprint, and what comes next.
 ///
@@ -126,6 +126,7 @@ typed Value subclass: BlueprintWalk
   /// - `#gate`: waiting at `gate`.
   /// - `#hearing`: a person has answered about a merge in words, and what they mean is found out.
   /// - `#offering`: as `#moving`, but waiting for the answer whether to create a work item.
+  /// - `#replying`: as `#working`, but waiting for the answer to a question of GitLab Duo.
   /// - `#finished`: the blueprint reached its end.
   /// - `#foreign`: the events don't fit the blueprint.
   field: place :: WalkPlace = #start
@@ -383,11 +384,11 @@ typed Value subclass: BlueprintWalk
           ifFalse: [self pullChecked: (PullVerdict from: event)];
       #TaskStarted -> self withTasksStarted: (d at: "count") |> withHasStarted: true;
       #DuoAsked -> self duoAsked: event;
-      #DuoStarted ->
-        self withDuo: ((self duo ifNil: [DuoRound new]) started: event)
-          |> withDuoCount: self duoCount + 1
-          |> withDuoPlan: self planNow
-          |> withDuoPlanStage: self planStage;
+      #DuoStarted -> self withDuo: ((self duo ifNil: [DuoRound new]) started: event)
+        // One that got nothing has begun no round.
+        |> withDuoCount: self duoCount + (event isAboutAnswer ifTrue: [0] ifFalse: [1])
+        |> withDuoPlan: self planNow
+        |> withDuoPlanStage: self planStage;
       #WentBack -> self leftDuo wentBack: d;
       #WayChosen -> self wayChosen: event;
       #StageCompleted -> (self withDuo: nil) completed: (d at: "stage") outputs: (d at: "outputs");
@@ -405,6 +406,7 @@ typed Value subclass: BlueprintWalk
         self withTalk: (self talk applying: event)
           |> withPlace: (self.place =:= #worked ifTrue: [#heeding] ifFalse: [self.place]);
       #GateAnswered -> [
+        self.place =:= #replying ifTrue: [^self repliedWith: event]
         (self isAskingToMerge and: [(d at: "merged" ifAbsent: [false]) =:= true])
           ifTrue: [^self withPlace: #working |> withMerge: nil]
         way := self wayWhenMerged
@@ -506,6 +508,14 @@ typed Value subclass: BlueprintWalk
     event isAboutItem ifTrue: [
       ^self.place =:= #moving
         ifTrue: [self withPlace: #offering |> withWrites: (self writes withAsked: event eventId)]
+        ifFalse: [self foreign]
+    ]
+    event isAboutDuo ifTrue: [
+      round := self duo
+      ^(self.place =:= #working and: [round notNil])
+        ifTrue: [
+          self withPlace: #replying |> withDuo: (round withQuestion: (DuoQuestion from: event))
+        ]
         ifFalse: [self foreign]
     ]
     event isAboutResult ifTrue: [
@@ -1076,7 +1086,8 @@ typed Value subclass: BlueprintWalk
   /// The stages that a person can send the task back to: those that were entered, of the scope
   /// that it is in and of those around it. A question that is open has to be answered first.
   backStages -> List(String) =>
-    (#(#gate, #asking, #judging, #offering, #foreign) includes: self.place) ifTrue: [^#()]
+    (#(#gate, #asking, #judging, #offering, #replying, #foreign) includes: self.place)
+      ifTrue: [^#()]
     names := (self graph scopesAround: self scope)
       flatMap: [:s :: Scope | s stages collect: [:each :: Stage | each name]]
     names select: [:name :: String | self.attempts includesKey: name]
@@ -1414,8 +1425,9 @@ typed Value subclass: BlueprintWalk
   isAtStop -> Boolean =>
     self talk stop isNil ifTrue: [^false]
     (#(#moving, #finished) includes: self.place) or: [
-      self talk stopsNow
-        and: [(#(#judging, #asking, #gate, #offering, #foreign) includes: self.place) not]
+      self talk stopsNow and: [
+        (#(#judging, #asking, #gate, #offering, #replying, #foreign) includes: self.place) not
+      ]
     ]
 
   next -> Decision =>
@@ -1431,6 +1443,7 @@ typed Value subclass: BlueprintWalk
       #working -> self work;
       #judging -> AwaitGate new: #{#stage => self stageName, #gate => ResultReview gate};
       #offering -> AwaitGate new: #{#stage => self stageName, #gate => ItemWrites gate};
+      #replying -> AwaitGate new: #{#stage => self stageName, #gate => DuoQuestion gate};
       #asking -> AwaitGate new: #{
         #stage => self stageName,
         #gate => self askingGate,
@@ -2894,6 +2907,7 @@ typed Value subclass: BlueprintWalk
       isClear := (PushQuestion approves: answer) or: [answer matchesRegex: "(?i)^\\s*no\\b.*"]
       ^isClear ifTrue: [nil] ifFalse: ["nothing is done yet: {ItemWrites decides}"]
     ]
+    self.place =:= #replying ifTrue: [^DuoQuestion problemWith: answer]
     self.place =:= #gate ifFalse: [^nil]
     found := self gates detect: [:g :: GateSpec | g name =:= self.gate] ifNone: [^nil]
     (Approvals problemOf: given at: found agreed: self agreed)
@@ -3078,6 +3092,11 @@ typed Value subclass: BlueprintWalk
         #event => self.gateEvent,
         #answers => #(asWorker, ResultReview asForeman)
       }
+    ]
+    self.place =:= #replying ifTrue: [
+      round := self duo
+      asked := round isNil ifTrue: [nil] ifFalse: [round question]
+      ^asked isNil ifTrue: [nil] ifFalse: [asked openedIn: self stageName]
     ]
     self.place =:= #offering ifTrue: [
       ^OpenedGate new: #{
@@ -3295,7 +3314,13 @@ typed Value subclass: BlueprintWalk
     isOver := round isNil or: [round hasBegun or: [round told > 0]]
     old := isOver ifTrue: [self] ifFalse: [self leftDuo]
     seen := old duoLeft collect: [:r :: DuoRound | r withIsSeen: true]
-    old withDuoLeft: seen |> withDuo: (DuoRound asked: event)
+    asked := round isNil ifTrue: [DuoRound asked: event] ifFalse: [round next: event]
+    old withDuoLeft: seen |> withDuo: asked
+
+  /// It is no answer about the plan or the result, so nothing else changes.
+  repliedWith: event :: JournalEvent -> BlueprintWalk =>
+    round := self duo ifNil: [^self foreign]
+    self withPlace: #working |> withDuo: (round answered: event)
 
   leftDuo -> BlueprintWalk =>
     round := self duo ifNil: [^self]
