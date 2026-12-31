@@ -1,0 +1,151 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// ReadAnswer — a message of an agent taken apart for a person: the result that it ends with, what
+/// the agent says about each point of the task, and the report before that.
+///
+/// The result comes first, as it matters most and is short. A result that was cut, or isn't JSON,
+/// is left out, and `isBroken` says so.
+///
+/// ## Examples
+/// ```beamtalk
+/// (ReadAnswer in: "Tried it.\n\n\{""verdict"": ""works""" labels: #{} points: #()) report
+/// // => "Tried it."
+/// ```
+typed Value subclass: ReadAnswer
+  /// What the result means, as paragraphs in markdown.
+  field: said :: List(String) = #()
+  field: points :: List(PointAnswer) = #()
+  field: report :: String = ""
+  field: isBroken :: Boolean = false
+
+  /// `labels` has what people call the stages, by their names, and `points` the points of the task.
+  class in: text :: String
+      labels: labels :: Dictionary(String, String)
+      points: points :: List(String) -> ReadAnswer =>
+    whole := self mended: text
+    // To look for it costs more than to see that there is none.
+    isLikely := whole trim matchesRegex: "(?s).*\\}\\s*(?:```)?\\z"
+    found := isLikely ifTrue: [AnswerObject in: whole] ifFalse: [nil]
+    found isNil ifTrue: [^self unread: text]
+    said := AnswerText meaningOf: found labels: labels
+    said isEmpty ifTrue: [^self new withReport: text]
+    self new: #{
+      #said => said,
+      #points => (AnswerText pointsOf: found named: points),
+      #report => (AnswerObject before: whole)
+    }
+
+  /// `text` without the sign of a cut behind the object. A cut can have gone through the fence that
+  /// closes it, or have taken it away.
+  class mended: text :: String -> String =>
+    (text endsWith: "…") ifFalse: [^text]
+    end := text replaceRegex: "\\s*`*\\s*…\\z" with: ""
+    (MessageText isOpen: end) ifTrue: ["{end}\n```"] ifFalse: [end]
+
+  /// One without a result that can be read.
+  class unread: text :: String -> ReadAnswer =>
+    lines := text trim split: "\n"
+    first := self pieceIn: lines
+    first =:= 0 ifTrue: [^self new withReport: text]
+    self new: #{#report => ((lines take: first - 1) join: "\n") trim, #isBroken => true}
+
+  /// The number of the line at which a piece of a result begins that goes on to the end, or 0.
+  class pieceIn: lines :: List(String) -> Integer =>
+    number := 0
+    fence := 0
+    before := 0
+    isOpen := false
+    bare := 0
+    lines do: [:line :: String |
+      number := number + 1
+      (line startsWith: "```") ifTrue: [
+        isOpen := isOpen not
+        before := fence
+        fence := number
+      ]
+      // One with more behind it is something that the agent quotes.
+      (line matchesRegex: "^\\\{\\s*(""[a-zA-Z]+"".*)?\\z")
+        ifTrue: [bare := (line matchesRegex: ".*\\}\\s+[a-zA-Z].*") ifTrue: [0] ifFalse: [number]]
+    ]
+    isOpen ifTrue: [^(self isPiece: (lines drop: fence)) ifTrue: [fence] ifFalse: [0]]
+    (fence > 0 and: [fence =:= number]) ifTrue: [
+      inside := (lines take: number - 1) drop: before
+      ^(self isPiece: inside) ifTrue: [before] ifFalse: [0]
+    ]
+    (bare > fence and: [self isPiece: (lines drop: bare - 1)]) ifTrue: [bare] ifFalse: [0]
+
+  /// Whether `lines` are an object that says how a stage ended, or one that was cut.
+  class isPiece: lines :: List(String) -> Boolean =>
+    text := (lines join: "\n") trim
+    text =:= "…" ifTrue: [^true]
+    (text startsWith: "\{") ifFalse: [^false]
+    (text endsWith: "…") or: [text matchesRegex: "(?s).*""(verdict|decision|choice)""\\s*:.*"]
+
+  /// Whether the report is not all of it.
+  isCut -> Boolean => self.report matchesRegex: "(?s).*…\\s*(```)?\\s*\\z"
+
+  // --- As text ---
+
+  /// All of it as markdown.
+  text -> String =>
+    points := self.points isEmpty
+      ifTrue: [#()]
+      ifFalse: [
+        lines := self openPoints ++ self metPoints collect: [:a :: PointAnswer | "- {self line: a}"]
+        #("{self count}:\n{lines join: "\n"}")
+      ]
+    broken := self.isBroken
+      ifTrue: [#("The result can't be read here. The session has it.")]
+      ifFalse: [#()]
+    ((self.said ++ points) ++ #(self.report) ++ broken) reject: [:p :: String | p isEmpty]
+      |> join: "\n\n"
+
+  /// Such as `4 of 5 points met`.
+  count -> String =>
+    all := self.points size
+    "{self metPoints size} of {all} {all =:= 1 ifTrue: ["point"] ifFalse: ["points"]} met"
+
+  metPoints -> List(PointAnswer) =>
+    self.points select: [:a :: PointAnswer | a isMet]
+
+  openPoints -> List(PointAnswer) =>
+    self.points reject: [:a :: PointAnswer | a isMet]
+
+  headOf: a :: PointAnswer -> String => "Point {a number}, {a stateText}"
+
+  line: a :: PointAnswer -> String =>
+    text := a text isEmpty ifTrue: [""] ifFalse: [": {a text}"]
+    seen := a evidence collect: [:e :: PointEvidence | e text]
+    why := a why trim isEmpty ifTrue: [#()] ifFalse: [#(Excerpt line: a why |> take: 1000)]
+    more := why ++ seen
+    "{self headOf: a}{text}{more isEmpty ifTrue: [""] ifFalse: [" ({more join: "; "})"]}"
+
+  // --- For a page ---
+  html -> String =>
+    "{Markdown html: (self.said join: "\n\n")}{self pointsHtml}{Markdown html: self.report}"
+
+  /// Those that are met unfold. The others are always seen.
+  pointsHtml -> String =>
+    self.points isEmpty ifTrue: [^""]
+    met := self metPoints
+    open := self openPoints
+    count := met isEmpty
+      ifTrue: ["<p>{self count}</p>"]
+      ifFalse: [
+        "<details class=""points""><summary>{self count}</summary>{self listOf: met}</details>"
+      ]
+    "{count}{open isEmpty ifTrue: [""] ifFalse: [self listOf: open]}"
+
+  listOf: list :: List(PointAnswer) -> String =>
+    items := list collect: [:a :: PointAnswer |
+      text := a text isEmpty ifTrue: [""] ifFalse: [": {Html text: a text}"]
+      why := a why trim isEmpty ifTrue: [""] ifFalse: ["<div>{Html text: a why trim}</div>"]
+      seen := a evidence collect: [:e :: PointEvidence |
+        saw := Excerpt line: e saw |> take: 600
+        more := saw isEmpty ifTrue: [""] ifFalse: [": {Html text: saw}"]
+        "<div class=""seen"">{Html text: e kind} <code>{Html text: e what}</code>{more}</div>"
+      ]
+      "<li><b>{self headOf: a}</b>{text}{why}{seen join: ""}</li>"
+    ]
+    "<ul class=""points"">{items join: ""}</ul>"
