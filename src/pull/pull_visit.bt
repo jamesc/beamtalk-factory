@@ -40,7 +40,8 @@ typed Value subclass: PullVisit
   field: handed :: Dictionary(String, String) = #{}
   /// What agents have said about review threads; see `ThreadCare`.
   field: said :: Dictionary(String, Dictionary) = #{}
-  /// The threads that have their answer and are not resolved yet; see `ThreadCare`.
+  /// The threads that have their answer and that the look before could not resolve; see
+  /// `ThreadCare`. Any other look forgets them, as somebody may have opened them again since.
   field: closing :: List(String) = #()
   field: since :: Integer = 0
   /// How long to wait for a first check, before it counts as having none.
@@ -112,7 +113,8 @@ typed Value subclass: PullVisit
     awaitsChecks := judged isRunning
       and: [found checks anySatisfy: [:c :: PullCheck | c hasResult not]]
     isKept := self.keepsJobs and: [judged result =:= #green]
-    after := awaitsChecks ifTrue: [visit knowingDueOf: found commit token: token] ifFalse: [visit]
+    after := (awaitsChecks ifTrue: [visit knowingDueOf: found commit token: token] ifFalse: [visit])
+      withClosing: judged closing
     verdict := judged
     awaitsChecks ifTrue: [
       verdict := judged withDue: after due
@@ -214,10 +216,6 @@ typed Value subclass: PullVisit
     waited := verdict review match: [
       w :: ReviewWait -> after withPull: (after pull withReview: w);
       _ -> after
-    ]
-    waited := verdict closing match: [
-      keys :: List -> waited withClosing: keys;
-      _ -> waited
     ]
     verdict result =:= #draft ifFalse: [^{verdict, waited}]
     after markReady: verdict token: token
@@ -606,13 +604,21 @@ typed Value subclass: PullVisit
         {key, _} := pair
         key
       ]
+        |> reject: [:key :: String | key isEmpty]
+      pauseMs := self pauseIn: unresolved
       anew := askers isEmpty ifTrue: [nil] ifFalse: [self awaitAgain: askers at: found token: token]
-      anew isNil ifFalse: [^anew withLeftOut: leftOut |> withAdvice: advice |> withClosing: closing]
+      anew isNil ifFalse: [
+        ^anew withLeftOut: leftOut
+          |> withAdvice: advice
+          |> withClosing: closing
+          |> withPauseMs: pauseMs
+      ]
       (left isNil and: [unresolved isNotEmpty]) ifTrue: [
         ^self waiting: (self aboutUnresolved: unresolved)
           |> withLeftOut: leftOut
           |> withAdvice: advice
           |> withClosing: closing
+          |> withPauseMs: pauseMs
       ]
       (left isNil and: [self.isPart not and: [self isToUpdate: found]])
         ifTrue: [^self behind: found]
@@ -634,6 +640,7 @@ typed Value subclass: PullVisit
         |> withLeftOut: leftOut
         |> withAdvice: advice
         |> withClosing: closing
+        |> withPauseMs: pauseMs
     ]
     keys := (threads collect: [:t :: PullThread | self keyOf: t])
       ++ (reviews collect: [:r :: PullComment | self keyOfReview: r])
@@ -857,7 +864,7 @@ typed Value subclass: PullVisit
     ((self.handed at: name ifAbsent: [""]) endsWith: " {commit}") not
 
   /// What still stands in the way of green, although agents had all of it, or nil, and
-  /// `{key, exception}` of each thread that could not be resolved.
+  /// `{key, why}` of each thread for which that failed, as in `ThreadCare see:token:`.
   leftOf: heard :: PullTalk
       at: commit :: String
       token: token :: String -> Tuple(PullTurn | Nil, List(Tuple)) =>
@@ -870,16 +877,25 @@ typed Value subclass: PullVisit
     isNewer := [:t :: PullThread | self isAnswered: (self keyOf: t) at: commit]
     open :: List(PullThread) := #()
     unresolved :: List(Tuple) := #()
+    // What only a person can do. It is tried again all the same, as they may give the right to it.
     refused :: List(PullThread) := #()
     heard threads do: [:t :: PullThread |
-      seen := self.mayWrite ifTrue: [care see: t token: token] ifFalse: [#open]
+      // Once the host wants a pause, it gets no more to do.
+      wall := unresolved detect: [:pair :: Tuple | (self pauseIn: #(pair)) > 0] ifNone: [nil]
+      seen := self.mayWrite
+        ifFalse: [#open]
+        ifTrue: [
+          wall match: [
+            {_, why} -> {"", why};
+            _ -> care see: t token: token
+          ]
+        ]
       seen match: [
         #resolved -> nil;
         #open -> open := open add: t;
-        e -> [
-          unresolved := unresolved add: {care keyOf: t, e}
-          // Trying again doesn't help then.
-          e kind =:= #argument_error ifTrue: [refused := refused add: t]
+        {key, why} -> [
+          unresolved := unresolved add: {key, why}
+          (self isRefusal: why) ifTrue: [refused := refused add: t]
         ] value
       ]
     ]
@@ -892,7 +908,8 @@ typed Value subclass: PullVisit
     done := all size - again
     silent := (newer select: [:t :: PullThread | (care lastSaid: t) isNil]) size
     parts := #(
-      refused isEmpty ifTrue: [""] ifFalse: [self aboutRefused: unresolved],
+      self aboutRefused: (unresolved select: [:pair :: Tuple | self isRefused: pair]),
+      self aboutUnresolved: (unresolved reject: [:pair :: Tuple | self isRefused: pair]),
       self
         aboutAnswered: done
         isForPeople: (all anySatisfy: [:t :: PullThread | care isForPeople: t]),
@@ -909,17 +926,34 @@ typed Value subclass: PullVisit
       at := t anchor isEmpty ifTrue: [url] ifFalse: ["{url}#{t anchor}"]
       t place isEmpty ifTrue: [at] ifFalse: ["{t place}: {at}"]
     ]
-    rest := (heard reviews isEmpty and: [open size <= PullVisit maxPlaces])
+    rest := (heard reviews isEmpty and: [refused size + open size <= PullVisit maxPlaces])
       ifTrue: [#()]
       ifFalse: [#(url)]
     {PullTurn what: (parts join: "; ") places: places ++ rest, unresolved}
 
   /// The next look tries it again.
   aboutUnresolved: all :: List(Tuple) -> String =>
+    all isEmpty ifTrue: [^""]
     {_, e} := all first
-    "{self count: all size of: "review comment"} could not be resolved on {self title} yet: {self reasonOf: e}"
+    "{self count: all size of: "review comment"} could not be answered or resolved on {self title} yet: {self reasonOf: e}"
+
+  isRefusal: e :: Exception -> Boolean => e kind =:= #argument_error
+
+  isRefused: pair :: Tuple -> Boolean =>
+    {_, e} := pair
+    self isRefusal: e
+
+  /// The longest that the host has asked for, in milliseconds, or 0.
+  pauseIn: all :: List(Tuple) -> Integer =>
+    all
+      inject: 0
+      into: [:n :pair |
+        {_, e} := pair
+        n max: ((HostPause in: e) ifNil: [0])
+      ]
 
   aboutRefused: all :: List(Tuple) -> String =>
+    all isEmpty ifTrue: [^""]
     {_, _, them} := self wordsFor: all size
     "{self aboutUnresolved: all}. Resolve {them} there"
 
