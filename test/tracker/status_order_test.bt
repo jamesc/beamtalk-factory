@@ -1,0 +1,210 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a `TrackerJob` does with a `StatusOrder`, and when it leaves the status alone.
+NodeTestCase subclass: StatusOrderTest
+  field: book = nil
+
+  setUp =>
+    System setEnv: "FACTORY_TEST_TRACKER_KEY" value: "planted-5512"
+    self.book := TrackerBook spawn
+    self.book set: (self issueWith: "Backlog")
+    self
+
+  tearDown =>
+    self.book stop
+    self
+
+  issueWith: status =>
+    FakeTracker issue withStatus: (FakeTracker status: status)
+      |> withOpen: (#("Backlog", "Planning", "In Progress") collect: [:n | FakeTracker status: n])
+
+  step =>
+    TrackerStep new: #{
+      #worker => TrackerStep ownWorker,
+      #permission => (TrackerPermission token: "FACTORY_TEST_TRACKER_KEY" team: "ENG"),
+      #tracker => (FakeTracker book: self.book),
+      #task => "fix-1",
+      #root => "/tmp",
+      #waits => #(1, 1)
+    }
+
+  run: status => self run: status on: "ENG-7"
+
+  run: status on: issue =>
+    {#told, outputs} := TrackerJob spawn
+      run: self step
+      order: (IssueOrder new: #{#issue => issue, #status => status})
+    outputs
+
+  /// The order for `name`, on an issue that was in Backlog, after the service set `own`.
+  to: name after: own =>
+    StatusOrder new: #{
+      #wanted => name,
+      #before => (FakeTracker status: "Backlog"),
+      #own => (own collect: [:n | "id of {n}"])
+    }
+
+  back: own => self to: nil after: own
+
+  result: outputs => (outputs at: "status") at: "result"
+
+  now: outputs => ((outputs at: "status") at: "now") at: "name"
+
+  statusNow => (self.book issue: "") status name
+
+  /// Only looked at: what the issue had before is recorded before anything is written.
+  testTheFirstOrderOnlyLooks =>
+    outputs := self run: (StatusOrder wanted: "planning")
+    self
+      assert: (self result: outputs)
+      equals: "seen"
+    self
+      assert: (self now: outputs)
+      equals: "Backlog"
+    self
+      assert: (TrackedStatus from: ((outputs at: "status") at: "now"))
+      equals: (FakeTracker status: "Backlog")
+    self
+      assert: self.book writes
+      equals: #()
+
+  testTheStatusIsSetOnce =>
+    order := self to: "planning" after: #()
+    outputs := self run: order
+    self assert: (self result: outputs) equals: "set"
+    self assert: ((outputs at: "issue") at: "written") equals: #("the status: Backlog -> Planning")
+    self assert: self statusNow equals: "Planning"
+    // As after a restart that lost the record.
+    self assert: (self result: (self run: order)) equals: "set"
+    self assert: self.book writes equals: #("change")
+
+  testOneStageAfterTheOtherAndBack =>
+    self run: (self to: "Planning" after: #())
+    self run: (self to: "In Progress" after: #("Planning"))
+    self assert: self statusNow equals: "In Progress"
+    again := self run: (self to: "In Progress" after: #("Planning"))
+    self assert: (self result: again) equals: "set"
+    self run: (self to: "Planning" after: #("Planning", "In Progress"))
+    self assert: self statusNow equals: "Planning"
+    kept := self run: (self to: "Planning" after: #("Planning", "In Progress"))
+    self assert: (self result: kept) equals: "kept"
+    self assert: self.book writes size equals: 3
+
+  testWhatAPersonHasChangedStays =>
+    #(
+      {"In Progress", self to: "Planning" after: #()},
+      {"Backlog", self to: "In Progress" after: #("Planning")},
+      {"In Progress", self back: #("Planning")}
+    )
+      do: [:each |
+        {now, order} := each
+        self.book set: (self issueWith: now)
+        outputs := self run: order
+        self
+          assert: (self result: outputs)
+          equals: "changed"
+        self
+          assert: ((outputs at: "issue") at: "failed")
+          equals: #("the status is {now} now. Someone has changed it, so it stays")
+      ]
+    self assert: self.book writes equals: #()
+
+  testAClosedIssueStays =>
+    self.book set: ((self issueWith: "Planning") withIsClosed: true)
+    #(
+      StatusOrder wanted: "Planning",
+      self to: "In Progress" after: #("Planning"),
+      self back: #("Planning")
+    )
+      do: [:order | self assert: (self result: (self run: order)) equals: "closed"]
+    self assert: self.book writes equals: #()
+
+  testTheStatusBeforeComesBack =>
+    self.book set: (self issueWith: "Planning")
+    outputs := self run: (self back: #("Planning"))
+    self assert: (self result: outputs) equals: "set"
+    self assert: self statusNow equals: "Backlog"
+    self assert: (self result: (self run: (self back: #("Planning")))) equals: "kept"
+    self assert: self.book writes size equals: 1
+
+  testAStatusThatIsNotThere =>
+    outputs := self run: (StatusOrder wanted: "Done")
+    self
+      assert: (self result: outputs)
+      equals: "missing"
+    self
+      assert: ((outputs at: "issue") at: "failed")
+      equals: #(
+        "there is no status 'Done' that the service could set; there are Backlog, Planning, In Progress"
+      )
+
+  testAnIssueOfAnotherTeamIsNothing =>
+    outputs := self run: (StatusOrder wanted: "Planning") on: "UTF-8"
+    self assert: (self result: outputs) equals: "nothing"
+    self assert: self.book reads equals: 0
+
+  /// The write was carried out, and only its answer is missing.
+  testALostAnswerIsNoSecondWrite =>
+    self.book faults: #(nil, #lost)
+    outputs := self run: (self to: "Planning" after: #())
+    self assert: (self result: outputs) equals: "set"
+    self assert: self.book writes equals: #("change")
+
+  testAWriteThatDidNotComeThroughIsTriedAgain =>
+    self.book faults: #(nil, #down)
+    outputs := self run: (self to: "Planning" after: #())
+    self assert: (self result: outputs) equals: "set"
+    self assert: self.book writes equals: #("change")
+
+  /// Then the next stage has to know that the status may be the service's own.
+  testAfterALostAnswerNobodyCanLook =>
+    self.book faults: #(nil, #lost, #down, #down)
+    outputs := self run: (self to: "Planning" after: #())
+    self assert: (self result: outputs) equals: "unsure"
+    self assert: (((outputs at: "status") at: "wanted") at: "id") equals: "id of Planning"
+    self assert: ((outputs at: "issue") at: "unsure") size equals: 1
+
+  testATrackerThatIsAway =>
+    self.book faults: #(#down, #down, #down)
+    outputs := self run: (self to: "Planning" after: #())
+    self assert: (self result: outputs) equals: "missing"
+    self assert: ((outputs at: "issue") at: "failed") equals: #("Linear could not be reached")
+    self.book faults: #(nil, #refused)
+    outputs := self run: (self to: "Planning" after: #())
+    self assert: (self result: outputs) equals: "missing"
+    self assert: self.book writes equals: #()
+
+  /// It said yes, and did nothing.
+  testAWriteThatTheTrackerIgnores =>
+    self.book ignore: #(#status)
+    outputs := self run: (self to: "Planning" after: #())
+    self
+      assert: (self result: outputs)
+      equals: "missing"
+    self
+      assert: ((outputs at: "issue") at: "failed")
+      equals: #("the status Planning was written, but it is still Backlog")
+
+  testALabelThatStartsTasksIsNotTouched =>
+    ready := TrackedStatus new: #{
+      #id => "label ready",
+      #name => "ready",
+      #labels => #(FakeTracker label: "ready")
+    }
+    self.book set: ((self issueWith: "Backlog") withStatus: ready)
+    order := (self to: "Planning" after: #()) withBefore: ready
+    {#told, outputs} := TrackerJob spawn
+      run: (self step withStarters: #{"ready" => "nightly"})
+      order: (IssueOrder new: #{#issue => "ENG-7", #status => order})
+    self assert: (self result: outputs) equals: "missing"
+    self assert: (((outputs at: "issue") at: "failed") first
+      includesSubstring: "starts tasks of the automation 'nightly'"
+    )
+    self assert: self.book writes equals: #()
+
+  testAStatusOfLabelsIsReadBack =>
+    label := TrackedLabel new: #{#id => "7", #name => "status::Doing", #group => "status"}
+    status := TrackedStatus new: #{#id => "label x", #name => "x", #labels => #(label)}
+    read :: Dictionary(String, Dynamic) := (Json parse: (Json generate: status data)) unwrap
+    self assert: (TrackedStatus from: read) equals: status
