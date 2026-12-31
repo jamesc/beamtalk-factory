@@ -262,8 +262,8 @@ def plant(mark, home, name, undo):
         os.mkdir(others, 0o700)
     except FileExistsError:
         pass
-    if os.path.islink(others) or os.lstat(others).st_uid != os.getuid():
-        sys.exit(f"somebody else on this Mac has made {others}, so the sandbox can't be used")
+    if os.path.islink(others) or not os.path.isdir(others) or os.lstat(others).st_uid != os.getuid():
+        sys.exit(f"{others} isn't a directory of yours, so the sandbox can't be used")
     for path in (f"{temp}/{name}-shared", f"{others}/{name}-shared"):
         fresh(path, KEY)
     other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)", mark], env={"OTHER_KEY": KEY})
