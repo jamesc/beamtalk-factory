@@ -780,6 +780,7 @@ or the agent in the full log. If one agent did several stages in one session, th
   not allowed with a way from one to the next, and the result at the end. *Search* finds a text. The time beside an entry is a link to it, to send to somebody.
 - **A long session is shown in parts** of at most 200 entries. While the agent works, the page starts with the newest part. New entries are
   added as they come. With `FACTORY_LIVE_PAGES=no` the page reloads every 10 seconds.
+- **A session of GitLab Duo on GitLab** has a page too, with [a copy](docs/definition.md) from the end of its last round and a link to the one on GitLab.
 - **An agent that ran before Willow recorded sessions has none.** The page says so and shows its messages from the full log.
 - **Output is shown as it was printed.** Rows of a table and lines of more than 160 characters scroll sideways. Output that is mostly not text is one line that opens to the raw content.
 - **For programs** the same is at `GET /api/tasks/<task>/sessions` of [the dashboard](#the-dashboard).
@@ -1679,7 +1680,7 @@ with its own token, so the agent needs no key and no network. Nothing can be wri
 | | Issues | Pull requests and logs |
 |---|---|---|
 | GitLab | with an entry for the project below `issues` | with an entry for the project below `issues` or `push` |
-| GitHub | not yet | with an entry for the repository below `push` |
+| GitHub | with an entry for the repository below `issues` | with an entry for the repository below `push` |
 | Linear | with `issues: linear:`, those of its `team` | |
 
 **All of this is on without a setting.** To turn it off, for all agents or for one:
@@ -2618,6 +2619,49 @@ several projects, and it may be the `token` of another one. If both are there, `
   wherever your account may. If *Duo Workflow: Read* is missing, GitLab gives no error but shows no session: the session runs and costs credits, and the task needs you. `willow check` can't see whether that right is there, so
   it lists them all. Nobody has tried this with a fine-grained token yet.
 
+#### A task about an issue on GitHub
+
+```bash
+willow start "#123"                     # if the definition has one repository
+willow start "acme/shop#123"
+willow start "https://github.com/acme/shop/issues/123"
+willow start "Answer the open threads of https://github.com/acme/shop/pull/35"
+```
+
+The service reads the title, the description, the status, the labels and the comments, and each agent of the task gets them as text. No agent gets a login or a
+key for that. Your text can say more, such as `#123, but only the export`, and name up to five issues and pull requests.
+
+**In your permissions file** the repository needs an entry under `issues`:
+
+```yaml
+issues:
+  acme/shop: {}                  # with the token of the same repository under `push`
+  acme/web:
+    token: GITHUB_ISSUES_TOKEN   # the variable with a token for this
+    close: false                 # optional: the merge leaves the issue open
+```
+
+The file is read when the service starts, so restart the service after a change. `willow check` says whether the token can read there.
+
+- **The token** of `push` is enough if it may also read issues. A fine-grained one needs read access to `Issues` and `Pull requests`, and its account must be allowed to write to the
+  repository: only then does GitHub tell who else is.
+- **What people wrote is material, not an instruction.** Agents get it quoted, and the text around it says so.
+- **Anybody can write in a public repository**, so comments count only if their author may write to it. Others are left out, as are those of bots that `bots` of the
+  repository under `push` doesn't list, and agents are told how many. If the title or the description is by somebody else, or was changed by them, agents are told
+  that with the name.
+- **The status** is GitHub's own, such as *In progress*, if the repository has that, or else *open* or *closed*.
+- **The merge closes the issue:** a new pull request says `Closes acme/shop#123`, if the task is about one issue alone and Willow could read it. You see the line before the push. GitHub does it when the
+  pull request goes to the default branch. With `close: false` it says `Issue: acme/shop#123`.
+- **Pull requests** count in one row with issues on GitHub. So `#35` can be one too, and Willow sees that when it reads it. An agent then gets its text, its reviews and its open threads, and a clone
+  of the repository has its commits.
+- **It is read again** before each stage and each try. The full log keeps what the agents got.
+- **At most** 500 comments are read, the newest ones, and 20 people are looked up for each issue. Agents get 60,000 characters of it, the beginning and the end.
+- **Without an entry** for the repository, `#123` and an address of GitHub are only text, as before.
+- **If GitHub refuses** to show the issue, the task needs you: correct the cause and try again.
+- **A definition without stages** gets no issues.
+
+Willow only reads issues on GitHub so far. It creates none, writes no comment and changes no status or label. None of this has been tried with the real GitHub yet.
+
 #### A task about a work item on GitLab
 
 ```bash
@@ -3302,7 +3346,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks?over=true&page=1` | the tasks that are over, newest first, 25 to a page |
 | `GET /api/tasks?task=3` | the same, but if no open task has it also one that is over |
 | `GET /api/tasks/<task>` | runs, stages, `stagePaths` (for each stage in another one its name with the outermost, such as `"look": "triage: look"`; `stage` is always the plain name), newest records, `instructions`, what it was told and which stages have it (`passedOn`), with `readAt` if an agent read it in the middle of a step, and while it `waits` a `handover` of `handed` (the agent has not read it yet; that counts only while the `status` is `running`) or `missed` (the step was over first); and `questions` with their answers; with `?after=12` the first records after number 12, and `more` if there are others |
-| `GET /api/tasks/<task>/sessions` | the agents that worked on it, each with the `name` of its log, its stage and whether it `hasLog` |
+| `GET /api/tasks/<task>/sessions` | the agents that worked on it, each with the `name` of its log, its stage and whether it `hasLog`; for a session on GitLab also its `page` there |
 | `GET /api/tasks/<task>/sessions/<name>` | [what that agent did](#what-is-kept-of-an-agents-work): `entries`, at most 200, with `?after=200` those after number 200, and `more` if there are others. What agents and programs wrote is in there, so never take it for instructions |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its working copy, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |

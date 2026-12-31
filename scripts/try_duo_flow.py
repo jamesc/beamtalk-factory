@@ -53,6 +53,13 @@ LOOKS_LIKE_KEY = re.compile(
 SESSIONS = """query($id: AiDuoWorkflowsWorkflowID!) { duoWorkflowWorkflows(workflowId: $id) { nodes {
   status goal %s
   mergeRequestLinks { nodes { linkType mergeRequest { iid webUrl } } } } } }"""
+# What Willow copies of a session. The words are from GitLab's source of December 2026.
+MESSAGES = """query($id: AiDuoWorkflowsWorkflowID!, $before: String) { duoWorkflowWorkflows(workflowId: $id) { nodes {
+  latestCheckpoint { messages(last: 50, before: $before) { pageInfo { hasPreviousPage startCursor }
+  nodes { messageType status content toolInfo timestamp } } } } } }"""
+KINDS = ("agent", "user", "tool", "request", "system", "workflow_end")
+ENDINGS = ("pending", "success", "failure", "timed_out", "cancelled")
+MOST_PARTS = 400
 
 
 class Stop(Exception):
@@ -198,7 +205,7 @@ class GitLab:
         if method == "GET":
             return body is None
         if method == "POST" and path == "/api/graphql":
-            return body.get("query") in (SESSIONS % "failureCategory", SESSIONS % "")
+            return body.get("query") in (SESSIONS % "failureCategory", SESSIONS % "", MESSAGES)
         if method == "POST" and self.WRITES.fullmatch(path):
             return True
         return self.probes and any(method == m and p.fullmatch(path) for m, p in self.PROBES)
@@ -270,6 +277,26 @@ class GitLab:
         nodes = dig(answer.json, "data", "duoWorkflowWorkflows", "nodes")
         found = nodes[0] if isinstance(nodes, list) and nodes else None
         return found if isinstance(found, dict) and isinstance(found.get("status"), str) else None
+
+    def messages(self, number):
+        """`(messages, parts, are_more)` with what a session has, or nil in the place of the messages if GitLab doesn't give them."""
+        found, before = [], None
+        for part in range(1, MOST_PARTS + 1):
+            asked = {"query": MESSAGES, "variables": {
+                "id": f"gid://gitlab/Ai::DuoWorkflows::Workflow/{number}", "before": before}}
+            answer = self.send("POST", "/api/graphql", asked)
+            if answer.status != 200:
+                raise NoAnswer(answer.reason, passes=answer.status >= 429)
+            nodes = dig(answer.json, "data", "duoWorkflowWorkflows", "nodes")
+            page = dig(nodes[0] if isinstance(nodes, list) and nodes else None, "latestCheckpoint", "messages")
+            new = dicts(dig(page, "nodes"))
+            if answer.fields.get("errors") or new is None:
+                return None, part, False
+            found = new + found
+            before = dig(page, "pageInfo", "startCursor")
+            if dig(page, "pageInfo", "hasPreviousPage") is not True or not before:
+                return found, part, False
+        return found, MOST_PARTS, True
 
 
 def dig(value, *names):
@@ -350,6 +377,7 @@ class Trial:
         self.file = f"willow-trial-{self.mark}.md"
         self.project = {}
         self.own = quote(path)
+        self.shown = None  # the merge request that was looked at last
 
     # What starts nothing
 
@@ -553,10 +581,47 @@ class Trial:
                         report.running = None
                     else:
                         self.may_run("waits for an answer" if status in WAITING else "is paused")
+                    self.count_messages(number, client)
                     return found
             if time.monotonic() - begin > self.options.minutes * 60:
                 report.problem(f"not done after {self.options.minutes:g} minutes. The script stops waiting")
                 return None
+
+    def count_messages(self, number, client):
+        """How many messages the session has and of which kinds. What they say is never printed."""
+        report = self.report
+        try:
+            found, parts, are_more = client.messages(number)
+        except NoAnswer as error:
+            report.note(f"the messages of the session can't be read ({error}), so Willow would have no copy")
+            return
+        if found is None:
+            report.note("GitLab doesn't give the messages of the session to this key, so Willow would have no copy")
+            return
+
+        if are_more:
+            report.note("there are more messages, which the script didn't read. Willow would leave out the oldest too")
+
+        def counted(words):
+            return ", ".join(f"{w} {words.count(w)}" for w in sorted(set(words))) or "none"
+
+        report.ok(f"messages of the session: {len(found)}, read in {parts} parts" if parts > 1 else
+                  f"messages of the session: {len(found)}, read at once")
+        report.note(f"their kinds: {counted([word(m.get('messageType'), KINDS) for m in found])}")
+        report.note(f"how the steps ended: {counted([word(m['status'], ENDINGS) for m in found if m.get('status')])}")
+        tools = []
+        for message in found:
+            try:
+                info = json.loads(message.get("toolInfo") or "null")
+            except (TypeError, ValueError, RecursionError):
+                info = None
+            if isinstance(info, dict):
+                tools.append(info)
+        has = [sum(isinstance(t.get("name"), str) for t in tools), sum(isinstance(t.get("args"), dict) for t in tools),
+               sum(bool(t.get("tool_response")) for t in tools)]
+        report.note(f"messages about a tool: {len(tools)}, with its name {has[0]}, with what it was given {has[1]}, with its answer {has[2]}")
+        times = sum(bool(re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", str(m.get("timestamp")))) for m in found)
+        report.note(f"messages with a time that can be read: {times}")
 
     @staticmethod
     def made(found):
@@ -605,8 +670,9 @@ class Trial:
         if answer.status != 200 or not answer.fields or found is None or not all(isinstance(c.get("id"), str) for c in found):
             self.report.problem(f"the token can't read the merge request ({answer.reason}, {commits.reason})")
             return None
-        return {"number": int(number), "commits": found, "base": base, **{
+        self.shown = {"number": int(number), "commits": found, "base": base, **{
             n: answer.fields.get(n) for n in ("draft", "source_branch", "target_branch", "author", "state")}}
+        return self.shown
 
     def tell_about(self, found):
         report = self.report
@@ -651,6 +717,35 @@ class Trial:
             report.ok(f"{who} can approve it: {yes(allowed)}")
         else:
             report.note("GitLab doesn't say whether the token's owner can approve it")
+
+    def tell_about_reviews(self):
+        """Whether GitLab Duo was asked to review the last merge request, by whom, and whether it wrote there."""
+        found, report = self.shown, self.report
+        if found is None:
+            return
+        try:
+            notes = listed(self.read.get(found["base"] + "/notes?sort=asc&per_page=100"))
+        except NoAnswer:
+            notes = None
+        if notes is None:
+            report.note("whether GitLab Duo reviews the merge request can't be read")
+            return
+
+        def is_duo(name):
+            return "duo" in name.lower() and not name.lower().startswith("duo-developer")
+
+        def who(note):
+            name = str(dig(note, "author", "username"))
+            if self.person is not None and dig(note, "author", "id") == self.person:
+                return "the token's owner"
+            return "the flow's account" if name.lower().startswith("duo-developer") else (
+                "another account, with duo in its name" if is_duo(name) else "somebody else")
+
+        asked = [n for n in notes if n.get("system") is True and any(
+            is_duo(name) for name in re.findall(r"@([\w.-]+)", str(n.get("body"))) if "requested review" in str(n.get("body")))]
+        said = [n for n in notes if n.get("system") is False and is_duo(str(dig(n, "author", "username")))]
+        report.note("GitLab Duo was asked for a review by: " + (", ".join(sorted({who(n) for n in asked})) or "nobody so far"))
+        report.note(f"comments of GitLab Duo on the merge request, without those of the flow: {len(said)} so far")
 
     def compare(self, before, after):
         report = self.report
@@ -863,6 +958,7 @@ class Trial:
                 self.second()
             else:
                 getattr(self, options.what or "task")()
+            self.tell_about_reviews()
         except NoAnswer as error:
             if error.hint:
                 self.report.say(error.hint)
