@@ -55,7 +55,12 @@ The operator can go further, with `withoutApproval: true`: then Willow merges th
 does. In its place:
 
 1. **Both sides want it.** The permissions file has `withoutApproval`, and the definition has no approval on any way from the push to the merge. If Willow can't tell, it asks.
-   A gate with `when` isn't one, as it is a question for some cases. But after any answer to it other than a plain yes, Willow asks before the merge.
+   The way goes through all levels (`WayToMerge`): out of a part of a stage to what follows that stage, and into the parts of the next one. An approval of a stage is asked after its parts, so that of
+   a stage in which the push is comes after the push, and counts. One before the push, such as that of the plan, doesn't, and neither does one of a stage after the merge. One of the stage that merges, or of a
+   stage around it, would only be asked after the merge. Willow takes it for a wish to be asked before, and asks. A way that pushes once more ends there, as the new push has its own way to the merge.
+   If the task has pushed in several stages, an approval counts too if it lies between an earlier one of them and the merge, with no later push on the way. So Willow asks if a stage of its own mends a conflict and pushes past the approval.
+   A gate with `when` isn't one, as it is a question for some cases. But once the task has pushed, Willow asks before the merge after any answer to it other than a plain yes. The same goes for a no to a later push.
+   An answer from before the first push doesn't have that effect, as it is about the plan or the work, and the agents get it.
    What the foreman makes of an answer in words never is a yes: it can only have you asked again, or send the work back.
 2. **Everything is looked at once more, for the commit that is merged,** whatever the definition waits for: checks (at least one has to have run and succeeded), reviews, threads, conflicts, and the rules of the
    host.

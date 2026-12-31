@@ -215,6 +215,8 @@ typed Value subclass: BlueprintWalk
   field: reviewed :: ReviewedCommits = ReviewedCommits new
   field: allowedFiles :: List(String) = #()
   field: mergeRefused :: Boolean = false
+  /// The stages in which the task has pushed so far.
+  field: pushedIn :: List(String) = #()
   field: mergeDecided :: MergeQuestion | Nil = nil
   field: mergeGrounds :: List(String) = #()
   /// Whether somebody else has added commits to the branch of the task, or that isn't known.
@@ -940,7 +942,6 @@ typed Value subclass: BlueprintWalk
 
   /// What the merge in the stage where the task is now depends on, if nobody says yes to it.
   mergeTrust: pull :: PushedPull -> MergeTrust =>
-    scope := (self.blueprint scopeOf: self stageName) ifNil: [self.blueprint]
     why := self mergeRefused
       ifTrue: ["a person has answered a question of this task with something else than yes"]
       ifFalse: [
@@ -948,9 +949,12 @@ typed Value subclass: BlueprintWalk
         (pull session > 0 or: [self duoCount > 0])
           ifTrue: ["GitLab Duo wrote the code and pushed it before any check"]
           ifFalse: [
-            (MergeTrust asksFrom: pull stage to: self stageName in: scope)
-              ifTrue: ["the definition has an approval before the merge"]
-              ifFalse: [self openProblem]
+            asked := WayToMerge
+              whyFor: pull stage
+              after: self pushedIn
+              merges: self stageName
+              in: self.blueprint
+            asked isEmpty ifTrue: [self openProblem] ifFalse: [asked]
           ]
       ]
     MergeTrust new: #{
@@ -1004,6 +1008,7 @@ typed Value subclass: BlueprintWalk
       |> withDuo: nil
       |> withVerdict: (self outcome verdictOf: (self stageAt: name) in: outputs)
       |> withPull: pull
+      |> withPushedIn: (pushed ifTrue: [(self pushedIn add: name) unique] ifFalse: [self pushedIn])
       |> withTests: tests
       |> withJobs: (pushed ifTrue: [#()] ifFalse: [self jobs])
       |> withIsJobless: (self isJobless and: [pushed not])
@@ -1177,7 +1182,7 @@ typed Value subclass: BlueprintWalk
           here withApproved: (self approved add: asked commit)
             |> withAllowedFiles: (self allowedFiles ++ asked versions) unique
         ]
-        ifFalse: [here]
+        ifFalse: [here withMergeRefused: (self mergeRefused or: [self pull pulls isNotEmpty])]
     ]
     self.place =:= #offering ifTrue: [
       isYes := PushQuestion approves: answer answer
@@ -1424,6 +1429,7 @@ typed Value subclass: BlueprintWalk
       reason: "its agent gave {self.refused} answers that could not be used when asked what the answer about the merge means; the last: {self.refusal ifNil: [""]}"
       action: "look at its full log, then try again to ask once more, or cancel it"
       otherwise: ask
+      cause: #resultWrong
 
   /// If a person's answer has led to a verdict with checks of its own, these are run before it
   /// counts. The result itself was looked at before the gate.
@@ -1541,6 +1547,7 @@ typed Value subclass: BlueprintWalk
       reason: "it has entered {self.visits} stages, so it may be going in circles"
       action: "look at its full log, then try again for up to {self.maxStages} more stages, or cancel it"
       otherwise: entry
+      cause: #resultWrong
 
   /// The next entry check of the stage. That nobody has changed the code is only said if one has
   /// run, which takes that for granted.
@@ -1564,6 +1571,7 @@ typed Value subclass: BlueprintWalk
         reason: "the entry check {held label} could not run at stage '{self stageName}': {held why ifNil: ["it ended early"]}"
         action: "fix the cause, then try again, which runs the checks again, or cancel the task"
         otherwise: run
+        cause: #checkOutside
     ]
     HoldTask
       reason: "the entry check {held label} failed at stage '{self stageName}'{held how}, before any agent began there. No agent has changed the code yet, so the cause is this machine or the branch that the task started from"
@@ -1693,11 +1701,12 @@ typed Value subclass: BlueprintWalk
           ]
           ifFalse: ["fix the cause, then try again, which checks it again, or cancel the task"]
       ]
-    HoldTask
-      reason: reason
-      action: action
-      otherwise: run
-      cause: ((held hasFailed and: [held isCommand]) ifTrue: [#exitCheckFailed] ifFalse: [#other])
+    HoldTask reason: reason action: action otherwise: run cause: (self causeOf: held)
+
+  causeOf: held :: CheckResult -> HoldCause =>
+    held isCommand
+      ifTrue: [held hasFailed ifTrue: [#exitCheckFailed] ifFalse: [#checkOutside]]
+      ifFalse: [held hasFailed ifTrue: [#resultWrong] ifFalse: [#needsPerson]]
 
   /// What a person does about a check of the service's own that holds the task.
   actionFor: held :: CheckResult -> String =>
@@ -1768,7 +1777,9 @@ typed Value subclass: BlueprintWalk
       #keepsJobs => self keepsJobs
     }
     pull isBlocked
-      ifTrue: [HoldTask reason: pull reason action: pull action otherwise: wait]
+      ifTrue: [
+        HoldTask reason: pull reason action: pull action otherwise: wait cause: pull holdCause
+      ]
       ifFalse: [wait]
 
   /// The command after a merge of the service's own, or nil. It runs as the agent that would have
@@ -1819,6 +1830,7 @@ typed Value subclass: BlueprintWalk
               reason: self main why
               action: "look at that pipeline. Then try again, and the task goes on without another look at it, or cancel the task. What it has done is merged already"
               otherwise: onward
+              cause: #checkOutside
         ]
       ] value;
       _ -> nil
@@ -2192,6 +2204,7 @@ typed Value subclass: BlueprintWalk
           facts: (self factsForWork: s)
         )
       )
+      cause: #needsPerson
 
   /// The service and then the foreman look at what the agent of `s` has said.
   checkClaim: s :: Stage -> CheckClaim | Nil =>
@@ -2325,6 +2338,7 @@ typed Value subclass: BlueprintWalk
         reason: "the result of stage '{s name}' was wrong {review wrong} times in a row, by what the service itself can see: {found reason take: 1000}"
         action: "look at its full log and its working copy, and help where the agent can't. Then try again, which sends it back to the agent, or cancel the task"
         otherwise: (self sendBack: s)
+        cause: #resultWrong
     ]
     why := found decision =:= #unusable
       ifTrue: [
@@ -2912,6 +2926,7 @@ typed Value subclass: BlueprintWalk
       reason: "the agent of stage '{self stageName}' gave {self misread} {what} that could not be used; the last: {why}"
       action: "look at its full log, then try again to ask once more, or cancel it"
       otherwise: again
+      cause: #resultWrong
 
   /// What `gate` asks, with what the service does after a yes: an agent may have said it otherwise.
   promptOf: gate :: GateSpec -> String =>
@@ -3143,6 +3158,7 @@ typed Value subclass: BlueprintWalk
       reason: "its agent gave {self.refused} answers that could not be used when asked how to go on after '{self origin}'; the last: {self.refusal ifNil: [""]}"
       action: "look at its full log, then try again to ask once more, or cancel it"
       otherwise: ask
+      cause: #resultWrong
 
   /// What the scope's worker has chosen, or the way that needs no choice.
   onlyWayIn: options :: List(RoutingOption) -> RoutingChoice | Nil =>
