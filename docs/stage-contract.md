@@ -87,6 +87,9 @@ task is held, as today. All have to pass on the same commit. If that changes, th
 - **As the foreman says:** the work goes back with its reason. After `verify` it means something else, [see below](#if-it-disagrees-with-the-reviewer).
 - **Your own words** go to the worker. After this and the one before, the count of two begins anew.
 
+**The first review of a commit also says what is asked for,** in the words of the issue, and what differs from it. If the task or the plan is at fault, you are asked once the foreman has accepted the review. See
+[The change compared with the issue](definition.md#the-change-compared-with-the-issue).
+
 **Why two times `back`:** the first names what is missing, the second is for what is left. After that the two disagree, and a third round costs a
 stage to learn nothing. *Alternatives:* one asks you for each half mended fault. Three is the number for commands, but there a program says
 when it is good. `FACTORY_MAX_STAGES` stays as the outer limit.
