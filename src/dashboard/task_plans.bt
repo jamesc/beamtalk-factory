@@ -1,0 +1,208 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// TaskPlans — the plans of a task, from its journal: those that a stage with `checkAs: plan` has
+/// handed over, and what became of each.
+///
+/// Where a person approves differs: at the stage itself, at the one around it, or at a stage of
+/// its own after that. The first of them with an approval decides. If the work begins without one,
+/// the plan counts as approved without a person.
+///
+/// ## Examples
+/// ```beamtalk
+/// TaskPlans new shown    // => nil
+/// ```
+typed Value subclass: TaskPlans
+  /// The oldest first.
+  field: all :: List(PlanNote) = #()
+  /// The stage at which a person approves the last one, or "" if none is known.
+  field: decider :: String = ""
+  /// Who has said yes to it so far, if it takes several.
+  field: agreed :: List(GateAnswer) = #()
+
+  /// Why the stage with the plan was left out, if there is no plan, or nil.
+  class skippedIn: story :: TaskStory -> String | Nil =>
+    left := story stages
+      detect: [:s :: StageNote | s givesPlan and: [s skipped notNil]]
+      ifNone: [nil]
+    left isNil ifTrue: [nil] ifFalse: [left skipped]
+
+  isEmpty -> Boolean => self.all isEmpty
+
+  /// The one that counts: what waits for a person, else what the work goes by, else the last one.
+  shown -> PlanNote | Nil =>
+    self.all isEmpty ifTrue: [^nil]
+    self.all last isSettled ifFalse: [^self.all last]
+    self.all reversed detect: [:p :: PlanNote | p counts] ifNone: [self.all last]
+
+  /// The one with that number, or nil.
+  at: record :: Integer -> PlanNote | Nil =>
+    self.all detect: [:p :: PlanNote | p record =:= record] ifNone: [nil]
+
+  /// `story` is the one after `event`.
+  applying: event :: JournalEvent in: story :: TaskStory -> TaskPlans =>
+    d := event data
+    event kind match: [
+      #StageCompleted -> self completed: event in: story |> saved: d;
+      #ItemWritten -> "{d at: "what"}" =:= "plan" ifTrue: [self sent: d] ifFalse: [self];
+      #GateOpened -> self opened: d in: story;
+      #GateAnswered -> self answered: event in: story;
+      #WayChosen -> self skipped: event;
+      #TransitionChosen -> self moved: d in: story;
+      #StageEntered -> self entered: "{d at: "stage"}" in: story;
+      _ -> self
+    ]
+
+  // --- What makes one ---
+  completed: event :: JournalEvent in: story :: TaskStory -> TaskPlans =>
+    name := "{event data at: "stage"}"
+    s := story noteOf: name
+    hasText := (event data at: "outputs") match: [
+      #{"text" => text :: String} -> text trim isNotEmpty;
+      _ -> false
+    ]
+    (s notNil and: [s givesPlan and: [hasText]]) ifFalse: [^self]
+    plan := PlanNote new: #{#record => event eventId, #at => event timestamp, #stage => name}
+    decider := (self groupOf: name in: story)
+      detect: [:each :: String | self asksAt: each in: story]
+      ifNone: [""]
+    self settle: #refused |> add: plan |> withDecider: decider |> withAgreed: #()
+
+  add: plan :: PlanNote -> TaskPlans => self withAll: (self.all add: plan)
+
+  /// The stage `name` and those that it is in, the innermost first.
+  groupOf: name :: String in: story :: TaskStory -> List(String) =>
+    s := story noteOf: name
+    s isNil ifTrue: [#(name)] ifFalse: [#(name) ++ s around reversed]
+
+  asksAt: name :: String in: story :: TaskStory -> Boolean =>
+    s := story noteOf: name
+    s notNil and: [s approval notNil]
+
+  // --- What becomes of it ---
+
+  /// The last one, if nothing is decided about it.
+  pending -> PlanNote | Nil =>
+    (self.all isEmpty or: [self.all last isSettled]) ifTrue: [nil] ifFalse: [self.all last]
+
+  settle: state :: PlanState -> TaskPlans =>
+    self change: [:p :: PlanNote | p withState: state]
+
+  /// The last one, unless it is settled. Once one is approved the earlier ones are replaced.
+  change: block :: Block(PlanNote, PlanNote) -> TaskPlans =>
+    plan := self pending ifNil: [^self]
+    now := block value: plan
+    before := (self.all take: self.all size - 1) collect: [:p :: PlanNote |
+      (now counts and: [p counts]) ifTrue: [p withState: #replaced] ifFalse: [p]
+    ]
+    self withAll: (before add: now)
+
+  opened: d :: Dictionary in: story :: TaskStory -> TaskPlans =>
+    name := "{d at: "stage"}"
+    s := story noteOf: name
+    plan := self pending
+    (s isNil or: [plan isNil]) ifTrue: [^self]
+    gate := s approval
+    (name =:= self.decider and: [gate notNil and: [gate name =:= "{d at: "gate"}"]])
+      ifTrue: [^self settle: #waits]
+    ((self groupOf: plan stage in: story) includes: name)
+      ifTrue: [self settle: #asks]
+      ifFalse: [self]
+
+  answered: event :: JournalEvent in: story :: TaskStory -> TaskPlans =>
+    plan := self pending
+    (plan isNil or: [event isStillOpen]) ifTrue: [^self]
+    plan state =:= #asks ifTrue: [^self settle: #heard]
+    plan state =:= #waits ifFalse: [^self]
+    d := event data
+    given := GateAnswer
+      gate: "{d at: "gate"}"
+      answer: "{d at: "answer"}"
+      who: "{d at: "who"}"
+      through: "{d at: "through"}"
+    all := self withAgreed: (self.agreed add: given)
+    s := story noteOf: self.decider
+    gate := s isNil ifTrue: [nil] ifFalse: [s approval]
+    (gate isNil or: [(Approvals isYes: given answer at: gate) not]) ifTrue: [^all settle: #heard]
+    // The question is asked again for the others.
+    (Approvals needsMore: given at: gate agreed: self.agreed) ifTrue: [all] ifFalse: [all approved]
+
+  approved -> TaskPlans =>
+    names := self.agreed collect: [:a :: GateAnswer | a who]
+      |> select: [:who :: String | Asker isNamed: who]
+      |> unique
+    self change: [:p :: PlanNote | p withState: #approved |> withWho: (names join: ", ")]
+
+  /// A stage with an approval was left out.
+  skipped: event :: JournalEvent -> TaskPlans =>
+    s := (SkippedStage in: event) ifNil: [^self]
+    s approvals > 0 ifFalse: [^self]
+    s by =:= "person"
+      ifTrue: [self change: [:p :: PlanNote | p withState: #approved |> withWho: s who]]
+      ifFalse: [self unasked: s reasonText]
+
+  unasked: why :: String -> TaskPlans =>
+    self change: [:p :: PlanNote | p withState: #unasked |> withWhy: why]
+
+  /// Where the answer of a person in their own words has led, or a result that needs no yes.
+  moved: d :: Dictionary in: story :: TaskStory -> TaskPlans =>
+    from := "{d at: "from"}"
+    to := "{d at: "to"}"
+    plan := self pending
+    (plan isNil or: [from =/= self.decider]) ifTrue: [^self]
+    s := story noteOf: from
+    isTop := s isNil or: [s around isEmpty]
+    isBack := to =:= from
+      or: [to =:= plan stage or: [(self groupOf: plan stage in: story) includes: to]]
+    (isBack or: [to =:= "end" and: [isTop]]) ifTrue: [^self settle: #refused]
+    plan state =:= #heard ifTrue: [self approved] ifFalse: [self unasked: ""]
+
+  /// Another stage begins. It can be the one that asks, or one that only looks at the plan.
+  entered: name :: String in: story :: TaskStory -> TaskPlans =>
+    plan := self pending
+    s := story noteOf: name
+    (plan isNil or: [s isNil or: [self.decider isNotEmpty]]) ifTrue: [^self]
+    own := self groupOf: plan stage in: story
+    here := self groupOf: name in: story
+    isInside := own includes: here last
+    asks := here
+      detect: [:each :: String |
+        note := story noteOf: each
+        note notNil and: [note approval notNil and: [note givesCommits not]]
+      ]
+      ifNone: [""]
+    asks isEmpty ifFalse: [^self withDecider: asks]
+    (isInside or: [s onlyReads]) ifTrue: [self] ifFalse: [self unasked: ""]
+
+  // --- What is saved of it ---
+
+  /// What a stage has written to an issue in a tracker, if that was a plan. There it is always a
+  /// comment. What goes to a work item of a code host has a record of its own, `ItemWritten`.
+  saved: d :: Dictionary -> TaskPlans =>
+    (d at: "outputs") match: [
+      #{"issue" => found :: Dictionary, "comment" => _} ->
+        found isEmpty ifTrue: [self] ifFalse: [self sent: (d at: "outputs")];
+      #{"issue" => _} -> self sentIfPlan: (d at: "outputs");
+      _ -> self
+    ]
+
+  sentIfPlan: outputs :: Dictionary -> TaskPlans =>
+    d := outputs at: "issue"
+    lines := #("written", "failed", "unsure")
+      flatMap: [:key :: String | PlanNote linesAt: key in: d]
+    (lines anySatisfy: [:line :: String | line includesSubstring: "with the plan"])
+      ifTrue: [self sent: outputs]
+      ifFalse: [self]
+
+  /// It is the one that counts, or the last one if a stage saves what nobody has approved.
+  sent: outputs :: Dictionary -> TaskPlans =>
+    target := self shown ifNil: [^self]
+    d := (outputs at: "issue" ifAbsent: [nil]) match: [
+      found :: Dictionary -> found;
+      _ -> ^self
+    ]
+    comment := "{(outputs at: "comment" ifAbsent: [nil]) ifNil: [""]}"
+    self withAll: (self.all collect: [:p :: PlanNote |
+      p record =:= target record ifTrue: [p sent: d comment: comment] ifFalse: [p]
+    ]
+    )
