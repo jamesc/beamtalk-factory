@@ -1535,6 +1535,7 @@ your files and the network.
   has where it runs), and does what it likes when it is called. A tool that fetches
   any address or runs commands also gives the agent the network or a shell. A listed
   tool of a server that the worker doesn't have is a problem in `status`.
+- **Willow's own tools.** Agents can also read through the service; see [what agents can look up](#what-agents-can-look-up).
 - **Reading git.** With Claude Code, `git status`, `git log`, `git diff`, `git show` and `git blame` work at
   every level in the clones of the task, without being listed. The agent first changes to the clone with a `cd` in
   a call of its own, and is told so. Others that only read, such as `git branch -a` or `git ls-files`, work too, as Claude Code
@@ -1660,6 +1661,56 @@ has them. Look through them before you add them. The file is read when the servi
   the environment of the service and use its git login.
 - **An older build** doesn't know the two lists and doesn't start with them. Take them out before you go back. One that knows them may still not know
   `keys` with a colon, and then doesn't start either.
+
+#### What agents can look up
+
+While it works, an agent of Claude Code or Codex can ask Willow for three things. Willow asks the code host or the issue tracker
+with its own token, so the agent needs no key and no network. Nothing can be written that way, not even a comment.
+
+| Tool | What it answers |
+|---|---|
+| `issue` | title, status, labels, text and comments of the task's issue, or of another one by its number or key |
+| `pull_request` | state, checks, reviews, open threads, approvals and changed files of the task's pull request, or of another one by its number |
+| `job_log` | the end of the log of a failed job of a pull request |
+
+| | Issues | Pull requests and logs |
+|---|---|---|
+| GitLab | with an entry for the project below `issues` | with an entry for the project below `issues` or `push` |
+| GitHub | not yet | with an entry for the repository below `push` |
+| Linear | with `issues: linear:`, those of its `team` | |
+
+**All of this is on without a setting.** To turn it off, for all agents or for one:
+
+```yaml
+willowTools: false        # for every agent
+workers:
+  reviewer:
+    level: read
+    willowTools:
+      job_log: false      # this agent gets the other two
+```
+
+What is off for all can't be turned on for one. The service reads the file when it starts.
+
+- **Only these places:** the repositories of the definition for which this file has a token, and the team in Linear. So if several factories share this file, whoever
+  can change one of their definitions can have its agents read what the file has a token for. `reads` only limits repositories without an entry below `push`; against the rest `willowTools: false` helps, or a file for each factory. An agent says a number, a
+  key or the name of one of these repositories, never an address. It can read all issues and pull requests there that the token can read.
+  Confidential work items and internal comments on GitLab need `confidential: true`, as in [a task about a work item on GitLab](#a-task-about-a-work-item-on-gitlab).
+- **Text from other people is marked.** It comes quoted, with who wrote it, and the agent is told that it is material and no instruction. Comments of
+  people who may not write to the repository are left out, as with [reviews](#waiting-until-the-pull-request-is-green), and the answer says how many. If such a person wrote the title or
+  the text itself, it says so. Linear doesn't tell who may write to your repositories. A log is whatever the programs of the job printed.
+- **This doesn't stop an agent from being fooled** by a text, or from writing what it has read into code that it then pushes. If a repository is public and its issues aren't,
+  turn off `issue`, or keep the question before each push.
+- **Keys** that the service knows are masked. A long answer is cut in the middle and says so.
+- **Limits:** an answer is kept for a minute, and a run of an agent can ask 200 questions, of which one about a pull request counts as four and one for a
+  log as two. If a host wants a pause, the agent is told how long.
+- **The log of the task** shows each question that Willow gets.
+- **Not for these:** GitLab Duo takes no such tools. The runs in which the foreman checks a result, and those that answer your questions about a task, don't get them: they judge by
+  what they were given.
+- **A server called `willow`** in the definition comes first. Its agents then don't get these tools, and the service's log says so.
+
+**A key for Linear that only agents used to read issues** is no longer needed. The old way still works. `willow check` names the agents that have
+a server of Linear's. To change over, add `issues: linear:` to this file, take the server and its key out of the definition, and take it out of `tools` and `keys` here.
 
 #### Only reading
 
@@ -1873,11 +1924,11 @@ push:
 If the definition has several entries, one with `host-approvals` has to come after those for the pipeline and the review, or people are asked too early. Whoever has already said something about that commit, is asked already, or has an approval that GitLab still counts, isn't asked. If the host
 refuses it, the task's page says why and the task goes on waiting. On GitLab it is the comment `/request_review @ann`, for which the account of `token` needs the role Developer; after a restart of the service it can come once more.
 
-**`requestReview`** is about [`from`](docs/definition.md#a-review-that-has-to-come) in the definition. A review by a bot can cost credits. With `allow` Willow asks for it, at most twice for each commit. With `ask`
+**`requestReview`** is about [`from`](docs/definition.md#a-review-that-has-to-come) in the definition, and about a bot in `bots` that has asked for changes. A review by a bot can cost credits. With `allow` Willow asks for it, at most twice for each commit. With `ask`
 the task needs you and says whom to ask. With `off`, the default, the bot has to begin by itself.
 
 **`requestReviewWith`** names a variable with a second key, for asking for these reviews and nothing else. Willow uses it only on the pull request that the task itself opened, and only for a
-bot that is in `from` and in `bots`. All else stays with `token`. No agent, check or setup command gets it. If it isn't set or the host refuses it, the task needs you and says why; `token` doesn't
+bot in `bots` that is in `from` or has asked for changes. All else stays with `token`. No agent, check or setup command gets it. If it isn't set or the host refuses it, the task needs you and says why; `token` doesn't
 stand in. Without this line Willow asks with `token`. On GitLab you need it if `token` belongs to a project or a group, see [below](#a-key-for-asking-for-reviews-on-gitlab). On GitHub you don't: there a
 [bot can ask Copilot too](https://docs.github.com/en/copilot/concepts/agents/code-review), and the review is billed to the organization then. With the key of a person it is billed for that person.
 
@@ -2537,8 +2588,8 @@ push:
 5. **`willow check`** says whose key it is, whether that is a person, and whether they may ask in this project.
 
 With `personToken` instead of `requestReviewWith` the key is for all that GitLab does only for a person: these reviews, and later code that GitLab Duo writes. One key is then enough, also for
-several projects, and it may be the `token` of another one. If both are there, `requestReviewWith` asks for the reviews. `developerFlow: allow` is for that code. No stage can use it yet; `willow check` says
-already whether the key and the project are fit for it.
+several projects, and it may be the `token` of another one. If both are there, `requestReviewWith` asks for the reviews. `developerFlow: allow` is for that code, see
+[GitLab Duo writes the code](docs/definition.md#gitlab-duo-writes-the-code); `willow check` says whether the key and the project are fit for it.
 
 - **What it does with it:** it asks GitLab whose key it is, and writes the comment `/request_review @GitLabDuo` on the task's merge request, once the pipeline of a commit has passed. The comment
   carries your name. For each commit it asks at most twice, and not while a review is under way or if one of the commit is there.
@@ -2546,6 +2597,17 @@ already whether the key and the project are fit for it.
 - **A fine-grained token** can do less: it has only [the rights that you give it](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens/), in the projects that you choose. By
   [GitLab's list](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_rest/) these requests need *Work Item: Create* for the comment and *User: Read*, and `willow check` also *Personal Access Token: Read* and
   *Member: Read*. The list doesn't say whether the command in the comment needs more, and nobody has tried it with Willow yet.
+- **The same fine-grained token for code by GitLab Duo** needs more. Give it these rights as well, by GitLab's lists for
+  [REST](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_rest/) and [GraphQL](https://docs.gitlab.com/auth/tokens/fine_grained_access_tokens_graphql/):
+
+  | Where | Rights |
+  |---|---|
+  | your user | *Duo Workflow: Create*, *Read* and *Resume*; *User: Read*; *Personal Access Token: Read* |
+  | the project | *Project: Read*, *Member: Read*, *Branch: Read*, *Merge Request: Read* |
+
+  GitLab doesn't describe how to change the rights of a token that exists. If its page offers no way, make a new one with the old rights and these. *Duo Workflow* can't be limited to one project: with it, sessions can be started
+  wherever your account may. If *Duo Workflow: Read* is missing, GitLab gives no error but shows no session: the session runs and costs credits, and the task needs you. `willow check` can't see whether that right is there, so
+  it lists them all. Nobody has tried this with a fine-grained token yet.
 
 #### A task about a work item on GitLab
 

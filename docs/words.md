@@ -60,7 +60,7 @@ them, so that you find one from the other.
 | key for asking for reviews | a person's token that Willow uses only for that | `requestReviewWith` |
 | person's token | a second key beside `token`, of a person: GitLab begins a review by its Duo, or its flow, only for a person | `personToken` |
 | code by GitLab Duo, *GitLab Duo writes the code* | GitLab's Developer flow writes code in a pipeline on GitLab. *Flow* alone only if GitLab Duo is named before. Not *agent*: that is one that Willow runs | `developerFlow` |
-| session on GitLab | one run of that flow, with a page on GitLab where it can be cancelled | `DuoSession` |
+| session on GitLab | one run of that flow, with a page on GitLab where it can be cancelled | `factory-duo`, `DuoSession`, `DuoStarted` |
 | draft, *mark as ready* | a pull request that isn't meant for a review yet, and what Willow does to change that | `draft: true` |
 | Willow merges | what Willow does with the pull request after your yes, if the permissions file lets it. Always say of which commit | `factory-merge`, `merge` |
 | merge without your yes, *without asking* | the same if nobody was asked. Say on what grounds | `withoutApproval`, `MergeDecided` |

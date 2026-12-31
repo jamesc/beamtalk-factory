@@ -335,6 +335,10 @@ PullRequestUpdated  stage, the pull request, commit, base, run: while it waits, 
                   the target branch into it, run that command and pushed the commit
 PullRequestReady  stage, the pull request: while it waits, the service has marked it as ready, which
                   was a draft until then
+DuoAsked          stage, mark, page: the service is about to ask GitLab for a session of GitLab Duo,
+                  with the mark in its goal; the page has all sessions of the project
+DuoStarted        stage, session, page: that session has begun. If it is missing, nobody knows
+                  whether one has
 MergeDecided      stage, the pull request, commit, base, grounds: the service is about to merge
                   though nobody has said yes to it
 PullRequestChecked  stage, result (green, red, merged, closed or rewritten), why; if red, what
@@ -516,6 +520,26 @@ For Codex, `edit` is its own sandbox: an agent runs any command, but writes only
 the workspace and has no network. A listed command runs outside the sandbox. If that
 is `git`, it also runs hooks and programs that the agent has put into the clone, so
 `git` shouldn't be listed for Codex.
+
+**Reading through the service.** An agent of Claude Code or Codex gets a tool server of Willow's own, `willow`, with `issue`, `pull_request` and `job_log`. Four classes, of
+which none does the work of another:
+
+- `McpServer` (`src/mcp`) only speaks the protocol: which message wants what, and how an answer looks. It has no connection and calls no tool, so
+  `willow mcp` ([docs/conversation.md](docs/conversation.md)) can use it as it is.
+- `McpMailbox` carries the messages as files. The agent's program starts a shell with a short script, which puts each line into `in` and waits for the file of the same name in
+  `out`. So there is no port, address or key, and it works in a container without network. Without containers a program with the same user can find the directory and ask as well, also the
+  agent of another task. It gets the same answers as this agent, never more, and the question is in this agent's log. The directory is `workspaces/.desk/<workspace>/<n>`, outside of the
+  workspace. The agent can write in `in` what it likes, so a file is first moved to where no agent writes, and read only if it is a plain file of at most 64 KB.
+- `AgentReads` (`src/reads`) decides what may be answered, and reads it. It is made from the definition and the permissions when a run starts (`Task withReads:`). A tool takes a number,
+  a key or one of the names in `places`, which are the repositories of the definition for which the operator has given a token. `job_log` takes only a job that the host lists for the
+  last commit of the pull request and that has failed. It goes by `IssueTracker`, `CodeForge`, `GitLabItem`, `GitLabPull` and `GitHubPull`, so the rule of whose words count is the one of the stages.
+- `AgentDesk` brings them together, one process per attempt. It ends with the attempt, keeps answers for a minute and passes on 200 questions, weighted by `AgentReads weightOf:`. It tells
+  the attempt of each question, and the log has them from there, not from the agent's program: so one that an agent put into `in` itself is there too. Only the last 50 answers stay in `out`. More than
+  2,000 messages or 1,000 files in `in` end it. It is no part of `mcpServers` of the
+  `RunSpec`, so an agent whose program didn't start it works on without: that is no missing server.
+
+Each tool is allowed by its whole name. A definition with a server that could be taken for `willow` gets none of this, as the leave would go to that server. The foreman's checks and the answers about a
+task (`AgentPermission offline`) don't get it: they judge by what they were given, and a text from outside would reach whoever decides.
 
 **`read`** is for agents that look and report, since all agents of a task share a workspace and
 a later one may run what an earlier one changed. How it is kept, checked against the real CLIs by
@@ -789,6 +813,7 @@ format of the journal stays. A task whose blueprint lacks it and whose worker is
   the plan as it is now, and that is compared.
 - *Whose plan.* The last line of a saved plan is a mark with the task's own UUID and a hash of the text above it (`ItemPlan`). Only a text that still has both is replaced. Anything else in the field stays, and the plan
   goes into a comment. A comment is the task's own only if the token's user has written it, too. Between the look and the write somebody could still save another plan: GitLab has no write that checks for that.
+  Two tries at the same moment could also still write two comments, as a comment can only be looked for before it is written.
 - *Untrusted text* is made harmless as for Linear, and `ForgeTerms safe:` puts a `\` before a line that GitLab would run as a command. Paths of the machine are replaced as well.
 - *Closing.* `PushOffer` writes `Closes group/project#58` instead of `Work item: …` if the task is about one work item alone and the entry doesn't say `close: false`.
 

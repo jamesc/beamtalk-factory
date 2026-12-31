@@ -280,6 +280,10 @@ typed Value subclass: BlueprintWalk
 
   /// The pull requests of the task, and what was found out about them.
   field: pull :: PullWait = PullWait new
+  /// The session of GitLab Duo that the stage has asked for in this visit, or nil.
+  field: duo :: DuoRound | Nil = nil
+  /// Those that the task has gone away from before they had made anything. They may still run.
+  field: duoLeft :: List(DuoRound) = #()
 
   /// What people said about the task.
   field: talk :: TaskTalk = TaskTalk new
@@ -309,7 +313,7 @@ typed Value subclass: BlueprintWalk
     d := event data
     event kind match: [
       #StageEntered -> [
-        after := self entered: (d at: "stage") attempt: (d at: "attempt")
+        after := self leftDuo entered: (d at: "stage") attempt: (d at: "attempt")
         isWait := (d at: "waits" ifAbsent: [false]) =:= true
         (isWait and: [after isAtEnd not])
           ifTrue: [after withIsWait: true |> withText: "" |> withPlace: #worked]
@@ -371,9 +375,11 @@ typed Value subclass: BlueprintWalk
           ifTrue: [self withMain: (self main checked: (PullVerdict from: event))]
           ifFalse: [self pullChecked: (PullVerdict from: event)];
       #TaskStarted -> self withTasksStarted: (d at: "count") |> withHasStarted: true;
-      #WentBack -> self wentBack: d;
+      #DuoAsked -> self duoAsked: event;
+      #DuoStarted -> self withDuo: ((self duo ifNil: [DuoRound new]) started: event);
+      #WentBack -> self leftDuo wentBack: d;
       #WayChosen -> self wayChosen: event;
-      #StageCompleted -> self completed: (d at: "stage") outputs: (d at: "outputs");
+      #StageCompleted -> (self withDuo: nil) completed: (d at: "stage") outputs: (d at: "outputs");
       #TransitionChosen -> self moved: (d at: "to") reason: (d at: "reason");
       #GateOpened -> self opened: event;
       #InstructionGiven -> self withTalk: (self talk applying: event);
@@ -876,9 +882,13 @@ typed Value subclass: BlueprintWalk
     why := self mergeRefused
       ifTrue: ["a person has answered a question of this task with something else than yes"]
       ifFalse: [
-        (MergeTrust asksFrom: pull stage to: self stageName in: scope)
-          ifTrue: ["the definition has an approval before the merge"]
-          ifFalse: [self openProblem]
+        pull session > 0
+          ifTrue: ["GitLab Duo wrote the code and pushed it before any check"]
+          ifFalse: [
+            (MergeTrust asksFrom: pull stage to: self stageName in: scope)
+              ifTrue: ["the definition has an approval before the merge"]
+              ifFalse: [self openProblem]
+          ]
       ]
     MergeTrust new: #{
       #why => why,
@@ -887,7 +897,8 @@ typed Value subclass: BlueprintWalk
       #planned => self planned,
       #hasOthers => self hasOthers,
       #awaitsReview => (MergeTrust awaitsReviewIn: self.blueprint),
-      #named => (MergeTrust namedIn: self.blueprint)
+      #named => (MergeTrust namedIn: self.blueprint),
+      #objectors => (PullVisit objectorsIn: self pull handed)
     }
 
   completed: name :: String outputs: outputs :: Dictionary -> BlueprintWalk =>
@@ -904,7 +915,8 @@ typed Value subclass: BlueprintWalk
       ifFalse: [back ifTrue: [self returned + 1] ifFalse: [self returned]]
     pull := (outputs at: "pullRequest" ifAbsent: [nil]) match: [
       url :: String ->
-        self pull pushed: "{outputs at: "commit" ifAbsent: [""]}" to: url by: (self stageAt: name);
+        self pull pushed: "{outputs at: "commit" ifAbsent: [""]}" to: url by: (self stageAt: name)
+          |> written: outputs;
       _ -> self pull
     ]
     tests := (outputs at: "pullRequest" ifAbsent: [nil]) match: [
@@ -926,6 +938,7 @@ typed Value subclass: BlueprintWalk
       _ -> false
     ]
     self withStage: name
+      |> withDuo: nil
       |> withVerdict: (self outcome verdictOf: (self stageAt: name) in: outputs)
       |> withPull: pull
       |> withTests: tests
@@ -3194,6 +3207,40 @@ typed Value subclass: BlueprintWalk
       ++ (self reviewFacts: s name) ++ self pullFacts
       ++ (failed collect: [:c :: CheckResult | BlueprintPrompt broken: c])
       ++ (BlueprintPrompt instructions: self talk instructions)
+
+  /// Another one is only asked for once a person was told of those before. The last one is dropped
+  /// if GitLab had said that it is over.
+  duoAsked: event :: JournalEvent -> BlueprintWalk =>
+    round := self duo
+    old := (round isNil or: [round hasBegun]) ifTrue: [self] ifFalse: [self leftDuo]
+    seen := old duoLeft collect: [:r :: DuoRound | r withIsSeen: true]
+    old withDuoLeft: seen |> withDuo: (DuoRound asked: event)
+
+  leftDuo -> BlueprintWalk =>
+    round := self duo ifNil: [^self]
+    self withDuo: nil |> withDuoLeft: (self duoLeft add: round)
+
+  /// What GitLab Duo gets for the stage that is under way: the stage's own prompt and the plan that
+  /// a person has approved last, whole, with the mark by which its session is found. Nothing else
+  /// that somebody has written goes in, as it can run commands on GitLab. Nil without a yes.
+  duoGoal: mark :: String -> String | Nil =>
+    plan := self approvedPlan
+    plan isNil ifTrue: [^nil]
+    BlueprintPrompt duo: (self stageAt: self stageName) plan: plan mark: mark
+
+  /// What the stage handed over at whose gate a person has answered last, if that was a yes and the
+  /// stage hasn't begun anew since. An answer in other words is no yes: what it wants isn't in the
+  /// text.
+  approvedPlan -> String | Nil =>
+    self told isEmpty ifTrue: [^nil]
+    {name, attempt, answer} := self told last
+    (self.attempts at: name ifAbsent: [0]) =:= attempt ifFalse: [^nil]
+    asked := (self stageAt: name) gates
+      detect: [:g :: GateSpec | g name =:= answer gate]
+      ifNone: [nil]
+    (asked notNil and: [Approvals isYes: answer answer at: asked]) ifFalse: [^nil]
+    text := self.outputs at: name ifAbsent: [""]
+    text trim isEmpty ifTrue: [nil] ifFalse: [text]
 
   /// The points of the task by number, once they are known, and those that are left.
   pointFacts -> List(String) =>

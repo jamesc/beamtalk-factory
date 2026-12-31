@@ -215,6 +215,22 @@ typed Server subclass: Task
   state: checkEntered :: Boolean = false
   /// Failures in a row to run one at all, that may go away.
   state: checkFailures :: Integer = 0
+  /// For a stage in which GitLab Duo writes the code. The mark of the session that this process has
+  /// noted and not yet asked for: only then nothing can have begun.
+  state: duoMark :: String = ""
+  /// Whether GitLab is being asked to start one, whether a person has said since that it should go
+  /// on, since when they give it more time, in milliseconds, and how often in a row the look at it
+  /// failed.
+  state: duoStarts :: Boolean = false
+  state: duoRetried :: Boolean = false
+  /// The mark of the session after which a person wants another one, having been told that it
+  /// costs, or "".
+  state: duoAgreed :: String = ""
+  /// Whether records were lost since the stage was last asked for one, so that nobody knows whether
+  /// they had a session.
+  state: duoMayBeLost :: Boolean = false
+  state: duoSince :: Integer = 0
+  state: duoFailures :: Integer = 0
 
   /// The last that its run or its check has said of what they are doing.
   state: activity :: AgentActivity | CheckActivity | Nil = nil
@@ -564,7 +580,10 @@ typed Server subclass: Task
     self held notNil ifTrue: [^#held]
     self.journalProblem notNil ifTrue: [^#recording]
     self.cancelling ifTrue: [^#cancelling]
-    (self.run notNil or: [self work notNil]) ifTrue: [^#running]
+    // While Willow looks at a session of GitLab Duo, the task waits for that all the same.
+    isLooking := self.waitingFor notNil
+      and: [self work notNil and: [self work kind =:= #duo and: [self isDuoStarting not]]]
+    (self.run notNil or: [self work notNil and: [isLooking not]]) ifTrue: [^#running]
     self.waitingFor notNil ifTrue: [^#waiting]
     self openedGate notNil ifTrue: [^#gate]
     self.slot =:= #wanted ifTrue: [#queued] ifFalse: [#starting]
@@ -581,7 +600,7 @@ typed Server subclass: Task
     self.cancelling := true
     self unhold
     // An order that is out is waited for, so that the journal has what came of it.
-    self isMergeOrdered ifFalse: [self stopRun]
+    (self isMergeOrdered or: [self isDuoStarting]) ifFalse: [self stopRun]
     self stopQuestion
     self pump
 
@@ -599,18 +618,25 @@ typed Server subclass: Task
     (self isHeldFor: #stop) ifTrue: [^self goOnFromStop: waiter by: asker]
     asker isNil ifFalse: [self.retries := self.retries add: asker]
     self let: waiter wait: #retry
+    // Who sends the task back from there has not said that.
+    agreed := (self isHeldFor: #duo) ifTrue: [self duoLastMark] ifFalse: [""]
     self letGoOn
+    self.duoAgreed := agreed
+    nil
 
   /// What a person has looked at no longer holds it.
   letGoOn -> Nil =>
     self.retriesSignIn := self isHeldFor: #signIn
     self.modelSeen := false
+    self.duoAgreed := ""
     self unhold
     self.allowed := true
     self.goAhead := true
     self.retried := true
     self.pushFailures := 0
     self.checkFailures := 0
+    self.duoFailures := 0
+    self.duoRetried := self duoRound notNil
     changeable := self.position after select: [:d :: Dependency | d mayChange]
     self.asksAgain := changeable collect: [:d :: Dependency | d taskId]
     // What the last run came to may be long out of date.
@@ -1598,7 +1624,8 @@ typed Server subclass: Task
           ifFalse: [self checkEnded: answer];
       #start -> self taskStarted: answer;
       #update -> self updateEnded: answer;
-      #merge -> self mergeTried: answer
+      #merge -> self mergeTried: answer;
+      #duo -> self duoAnswered: answer
     ]
 
   /// What has reached a server already, such as a push or a comment, stays. The programs of a
@@ -1606,6 +1633,7 @@ typed Server subclass: Task
   stopWork -> Nil =>
     work := self work
     self isMergeOrdered ifTrue: [self.mergeOrdered := false]
+    self.duoStarts := false
     self.work := nil
     self.checkEntered := false
     self.activity := nil
@@ -2034,6 +2062,7 @@ typed Server subclass: Task
   /// over, or is being cancelled, has no work that could be done twice.
   holdIfRecordsAreLost: lost :: Boolean -> Nil =>
     path := Journal pathIn: self.settings journalDir task: self.taskId
+    lost ifTrue: [self.duoMayBeLost := true]
     (lost and: [(self.position isClosed or: [self.cancelling]) not]) ifTrue: [
       self journalWorks
       self
@@ -2063,12 +2092,13 @@ typed Server subclass: Task
     self.cancelling ifTrue: [
       self.position lastEventId =:= 0 ifTrue: [^self over]
       // It may be merged at this moment. What came of it is written down first.
-      (self isMergeOrdered or: [self looksForMerge]) ifTrue: [^nil]
-      self lastMergeLook =:= #unknown ifTrue: [
-        ^self
-          write: (JournalEvent taskCancelledBy: self.canceller unsureOf: (self pullUrls join: ", "))
-      ]
-      ^self write: (JournalEvent taskCancelledBy: self.canceller)
+      (self isMergeOrdered or: [self looksForMerge or: [self isDuoStarting]]) ifTrue: [^nil]
+      // One that was only noted, or refused, has not begun.
+      rounds := self duoRounds reject: [:r :: DuoRound | r mark =:= self duoMark]
+      known := self lastMergeLook =:= #unknown
+        ifTrue: [JournalEvent taskCancelledBy: self.canceller unsureOf: (self pullUrls join: ", ")]
+        ifFalse: [JournalEvent taskCancelledBy: self.canceller]
+      ^self write: (JournalEvent cancelled: known during: rounds ++ self lostDuoRounds)
     ]
     (self isWorking or: [self.pullCall notNil]) ifTrue: [^nil]
     // Nothing is decided until then; `lookAtCode` comes back here.
@@ -2398,6 +2428,7 @@ typed Server subclass: Task
     (self isTracker: x worker) ifTrue: [^self enterOwnStage: x]
     (WaitStep isOwn: x worker in: self definitionNow) ifTrue: [^self enterWait: x]
     (MergeStep isOwn: x worker in: self definitionNow) ifTrue: [^self enterOwnStage: x]
+    // Of `factory-duo` too, whose step for the pull request is the same.
     (self lookStepOf: x worker) match: [
       nil -> nil;
       Result ok: _ -> ^self enterOwnStage: x;
@@ -2467,6 +2498,8 @@ typed Server subclass: Task
       ifTrue: [^self mergeIn: x stage]
     look := x child ifTrue: [self lookStepOf: x worker] ifFalse: [nil]
     look isNil ifFalse: [^self lookBack: look]
+    duo := x child ifTrue: [self duoStepOf: x worker] ifFalse: [nil]
+    duo isNil ifFalse: [^self duoBy: duo]
     // Any other turn needs an agent, and `mayLaunch:` then says that this is none.
     step := x child ifTrue: [self pushStepOf: x worker] ifFalse: [nil]
     step isNil ifFalse: [^self push: x by: step]
@@ -2661,7 +2694,7 @@ typed Server subclass: Task
   /// How large a change may be that nobody has approved, in any repository that `factory` pushes
   /// to, or nil if it may not be pushed at all.
   withoutApprovalIn: factory :: Factory -> SizeLimit | Nil =>
-    names := factory workers select: [:w :: Worker | PushStep isHarness: w settings harness]
+    names := factory workers select: [:w :: Worker | PushStep opensPull: w settings harness]
       |> flatMap: [:w :: Worker | WorkerRun specsOf: w in: factory]
       |> collect: [:r :: RepositorySpec | RepositoryName of: r]
       |> unique
@@ -2853,6 +2886,255 @@ typed Server subclass: Task
       _ -> #()
     ]
 
+  // --- GitLab Duo writes the code ---
+
+  /// Nil if `worker` is something else.
+  duoStepOf: worker :: String -> Result(DuoStep, String) | Nil =>
+    DuoStep of: worker in: self definitionNow task: self.taskId settings: self.settings
+
+  duoRound -> DuoRound | Nil =>
+    self.walk match: [
+      walk :: BlueprintWalk -> walk duo;
+      _ -> nil
+    ]
+
+  /// With those that the task has gone away from.
+  duoRounds -> List(DuoRound) =>
+    self.walk match: [
+      walk :: BlueprintWalk -> [
+        round := walk duo
+        round isNil ifTrue: [walk duoLeft] ifFalse: [walk duoLeft add: round]
+      ] value;
+      _ -> #()
+    ]
+
+  duoLastMark -> String =>
+    rounds := self duoRounds ++ self lostDuoRounds
+    rounds isEmpty ifTrue: [""] ifFalse: [rounds last mark]
+
+  /// One of which the lost records may have told, for a task in which GitLab Duo writes code. The
+  /// beginning of its mark is known.
+  lostDuoRounds -> List(DuoRound) =>
+    isLost := (self hasField: #duoMayBeLost) ifTrue: [self.duoMayBeLost] ifFalse: [false]
+    walk := self blueprintWalk
+    (isLost and: [walk notNil]) ifFalse: [^#()]
+    steps := walk workers collect: [:w :: String | self duoStepOf: w]
+    pages := steps flatMap: [:each |
+      each match: [
+        Result ok: step -> #(step page);
+        _ -> #()
+      ]
+    ]
+    pages collect: [:page | DuoRound new: #{#mark => "willow-{self.taskId}", #page => "{page}"}]
+
+  // An earlier build had no such slots.
+  duoMark -> String =>
+    (self hasField: #duoMark) ifTrue: [self.duoMark] ifFalse: [""]
+
+  isDuoStarting -> Boolean =>
+    (self hasField: #duoStarts) ifTrue: [self.duoStarts] ifFalse: [false]
+
+  /// Whether a person has said that it should go on. That counts for one look.
+  takeDuoRetry -> Boolean =>
+    was := (self hasField: #duoRetried) ifTrue: [self.duoRetried] ifFalse: [false]
+    self.duoRetried := false
+    self.duoAgreed := ""
+    was
+
+  /// Whether a person wants a new session after the last one. Only `offerDuo:action:` asks for
+  /// that: who tries again after another hold has not been told that it starts one.
+  takeDuoYes -> Boolean =>
+    agreed := (self hasField: #duoAgreed) ifTrue: [self.duoAgreed] ifFalse: [""]
+    self takeDuoRetry
+    agreed isNotEmpty and: [agreed =:= self duoLastMark]
+
+  offerDuo: why :: String action: action :: String -> Nil =>
+    self holdFor: why action: action cause: #other kind: #duo
+
+  /// Each session costs, so none is asked for twice without a person who knows it: that it is about
+  /// to be asked for is on disk before, and if the journal then has no number, only this process
+  /// can know that nothing has begun.
+  duoBy: found :: Result(DuoStep, String) -> Nil =>
+    self.leaving isNil ifFalse: [^nil]
+    found isError ifTrue: [^self waitFor: found error]
+    step := found unwrap
+    walk := self blueprintWalk ifNil: [^nil]
+    self releaseSlot
+    round := walk duo
+    round isNil ifTrue: [^self askDuoAgainBy: step in: walk]
+    round hasBegun ifTrue: [^self lookAtDuo: round by: step in: walk]
+    round mark =:= self duoMark ifTrue: [^self startDuo: round by: step in: walk]
+    self takeDuoYes ifTrue: [^self askDuoBy: step in: walk]
+    self
+      offerDuo: "it isn't known whether GitLab Duo has begun to write the code, since Willow got no clear answer. A session of it would have '{round mark}' at the beginning of its goal, on {round page}"
+      action: "look there. If there is one, cancel it, as Willow doesn't know its number. Then try again, which starts a new session and costs credits, or cancel the task"
+
+  /// The stage has none in this visit. If it was left before, the one of that time may still run.
+  askDuoAgainBy: step :: DuoStep in: walk :: BlueprintWalk -> Nil =>
+    // One that was refused has never begun.
+    left := (walk duoLeft reject: [:r :: DuoRound | r isSeen or: [r mark =:= self duoMark]])
+      ++ self lostDuoRounds
+    (left isEmpty or: [self takeDuoYes]) ifTrue: [^self askDuoBy: step in: walk]
+    pages := (left collect: [:r :: DuoRound | r shown]) join: ", "
+    self
+      offerDuo: "GitLab Duo may still be at work on this task from before: {pages}"
+      action: "look there, and cancel what still runs. Then try again, which starts a new session and costs credits, or cancel the task"
+
+  askDuoBy: step :: DuoStep in: walk :: BlueprintWalk -> Nil =>
+    before := walk pull pulls detect: [:p :: PushedPull | p session > 0] ifNone: [nil]
+    before isNil ifFalse: [
+      ^self
+        holdFor: "the work has gone back to GitLab Duo, and this version of Willow can't send it anything. The merge request is {before url}"
+        action: "cancel the task, and finish the merge request on GitLab"
+    ]
+    rules := PushRules for: self automation in: self.settings permissions
+    (rules notNil and: [rules paths isNotEmpty]) ifTrue: [
+      ^self
+        holdFor: "the automation '{rules automation}' may only change {rules paths join: ", "}, and nothing keeps GitLab Duo to that"
+        action: "cancel the task, or have an agent of Willow write the code"
+    ]
+    mark := "willow-{self.taskId}-{self.position lastEventId}"
+    goal := walk duoGoal: mark
+    goal isNil ifTrue: [
+      ^self
+        holdFor: "GitLab Duo only gets a plan that a person has approved, and the last answer in this task was no yes to one"
+        action: "give the definition an approval before the stage '{walk stageName}', or cancel the task"
+    ]
+    why := DuoStep problemWithGoal: goal
+    why isNil
+      ifFalse: [^self holdFor: why action: "cancel the task and start one with a shorter plan"]
+    self.duoMark := mark
+    self.duoMayBeLost := false
+    self takeDuoRetry
+    self write: (JournalEvent duoAsked: walk stageName mark: mark page: step page)
+
+  startDuo: round :: DuoRound by: step :: DuoStep in: walk :: BlueprintWalk -> Nil =>
+    goal := walk duoGoal: round mark
+    goal isNil ifTrue: [^nil]
+    self.waitingFor := nil
+    // From here on nobody knows it for sure.
+    self.duoMark := ""
+    self.duoStarts := true
+    job := DuoJob spawn
+    self begin: #duo job: job call: ((self ask: job then: #duoAnswered:) start: step goal: goal)
+
+  /// `waitingFor` stays while it looks, so that the page doesn't change each time.
+  lookAtDuo: round :: DuoRound by: step :: DuoStep in: walk :: BlueprintWalk -> Nil =>
+    rules := PushRules for: self automation in: self.settings permissions
+    push := step push
+      withRules: (rules isNil ifTrue: [nil] ifFalse: [rules withPoints: walk points])
+      |> withPlanned: (PushStep planned: walk planned in: self definitionNow)
+    job := DuoJob spawn
+    self
+      begin: #duo
+      job: job
+      call: ((self ask: job then: #duoAnswered:) look: (step withPush: push) at: round number)
+
+  duoAnswered: answer :: Result(Dynamic, Exception) -> Nil =>
+    self.work := nil
+    wasStart := self isDuoStarting
+    self.duoStarts := false
+    round := self duoRound
+    stage := self stage ifNil: [""]
+    round isNil ifTrue: [^self pump]
+    wasStart ifTrue: [^self duoStarted: answer for: round in: stage]
+    answer isOk ifTrue: [self.duoFailures := 0]
+    answer match: [
+      Result ok: {#working} -> self duoGoesOn: round;
+      Result ok: {#waits, _} -> self duoGoesOn: round;
+      Result ok: {#held, why, action} -> [
+        self takeDuoRetry
+        self holdFor: "{why}" action: "{action}"
+      ] value;
+      Result ok: {#ended, why} -> self duoEnded: "{why}";
+      Result ok: {#done, outputs} -> [
+        // The session that the lost records may have told of was this one.
+        self.duoMayBeLost := false
+        self write: (JournalEvent stageCompleted: stage outputs: outputs)
+      ] value;
+      Result error: e -> [
+        self.duoFailures := ((self hasField: #duoFailures) ifTrue: [self.duoFailures] ifFalse: [0]
+        ) + 1
+        why := "the session of GitLab Duo {round page} could not be looked at: {e hint ifNil: [e message]}"
+        self failed: e because: (why take: 1000) times: self.duoFailures
+      ] value;
+      _ -> nil
+    ]
+    nil
+
+  /// If the job was killed, nobody knows it either.
+  duoStarted: answer :: Result(Dynamic, Exception)
+      for: round :: DuoRound
+      in: stage :: String -> Nil =>
+    reply := answer match: [
+      Result ok: r :: DuoReply -> r;
+      _ -> DuoReply new
+    ]
+    reply kind matchExhaustive: [
+      #done -> [
+        self.duoSince := 0
+        page := self duoPageOf: reply number or: round page
+        self write: (JournalEvent duoStarted: stage session: reply number page: page)
+      ] value;
+      #later -> [
+        self.duoMark := round mark
+        self.cancelling ifTrue: [^self pump]
+        self
+          waitFor: "GitLab wants no new session yet: {reply why}"
+          thenAfter: self.settings mergeCheckMs
+      ] value;
+      // Not known of a start, so it counts as the unclear one.
+      #busy -> self pump;
+      #unclear -> self pump;
+      #refused -> [
+        // Nothing has begun, and the note for it is on disk already.
+        self.duoMark := round mark
+        self.cancelling ifTrue: [^self pump]
+        self
+          holdFor: "GitLab has started no session of GitLab Duo: {reply why}"
+          action: "fix the cause, then try again, or cancel the task"
+      ] value
+    ]
+    nil
+
+  duoPageOf: number :: Integer or: page :: String -> String =>
+    walk := self blueprintWalk
+    walk isNil ifTrue: [^page]
+    (self duoStepOf: (walk stageAt: (self stage ifNil: [""])) worker) match: [
+      Result ok: step -> step pageOf: number;
+      _ -> page
+    ]
+
+  /// A person who has said that it goes on gives it the whole time again.
+  duoGoesOn: round :: DuoRound -> Nil =>
+    limit := self.settings duoRoundMs
+    self takeDuoRetry ifTrue: [self.duoSince := Time nowMs]
+    given := (self hasField: #duoSince) ifTrue: [self.duoSince] ifFalse: [0]
+    minutes := limit div: 60000
+    Time nowMs - (round since max: given) > limit ifTrue: [
+      ^self
+        holdFor: "GitLab Duo has not finished within {minutes} minutes. Its session may still be running and cost credits: {round page}"
+        action: "look at the session. Try again to give it {minutes} more minutes, or cancel it there and then cancel the task"
+    ]
+    self
+      waitFor: "GitLab Duo writes the code on GitLab, for at most {minutes} minutes: {round page}"
+      thenAfter: self.settings duoCheckMs
+
+  /// A person decides about another session, as it costs. They may also have mended the old one, so
+  /// it was looked at first.
+  duoEnded: why :: String -> Nil =>
+    self takeDuoYes ifFalse: [
+      ^self
+        offerDuo: "GitLab Duo has not done the task: {why}"
+        action: "look at the session. Try again to start a new one, which costs credits, or cancel the task"
+    ]
+    walk := self blueprintWalk ifNil: [^self pump]
+    (self duoStepOf: (walk stageAt: walk stageName) worker) match: [
+      Result ok: step -> self askDuoBy: step in: walk;
+      _ -> self pump
+    ]
+    nil
+
   // --- Merging the pull request ---
 
   /// What a yes to `x` merges, or nil if the service doesn't merge right after it. Then the stage
@@ -2937,7 +3219,7 @@ typed Server subclass: Task
         people := Approvals mostIn: walk blueprint
         steps := pulls collect: [:p :: PushedPull |
           MergeStep new: #{
-            #push => (push withSkipped: walk skipped),
+            #push => (push withSkipped: walk skipped |> withOwnBranch: p branch),
             #pull => p,
             #approved => walk mergeYes,
             #people => people,
@@ -3568,7 +3850,8 @@ typed Server subclass: Task
     pull := x pulls detect: [:p :: PushedPull | p url =:= update url] ifNone: [nil]
     pull isNil ifTrue: [^self forgetUpdate]
     (self pushStepOf: pull worker) match: [
-      Result ok: step -> [
+      Result ok: found -> [
+        step := found withOwnBranch: pull branch
         self.waitingFor := nil
         job := UpdateJob spawn
         work := BranchUpdate new: #{#step => step, #pull => pull, #base => update base}
@@ -4317,10 +4600,46 @@ typed Server subclass: Task
       by: self.settings permissions
     )
 
+  /// `spec`, whose agent may read through the service what `AgentReads` lets it.
+  withReads: spec :: RunSpec -> RunSpec =>
+    current := self definitionNow
+    walk := self.walk
+    (current isNil or: [walk isNil]) ifTrue: [^spec]
+    // An agent that is to look only at what it was given doesn't get them.
+    (spec permission offline or: [(HarnessPermission canAsk: spec harnessType) not]) ifTrue: [^spec]
+    settings := self.settings
+    items := settings itemsFor: current task: self.taskId
+    // Without a blueprint a task has no issue and pushes nothing.
+    {named, urls} := walk match: [
+      b :: BlueprintWalk ->
+        {b items ++ b trackedToRead, b pull pulls collect: [:p :: PushedPull | p url]};
+      _ -> {#(), #()}
+    ]
+    tracker :: TrackerStep | Nil := (TrackerStep
+      toCheckIn: current
+      task: self.taskId
+      settings: settings
+    ) match: [
+      Result ok: step -> step;
+      Result error: _ -> nil
+    ]
+    reads := AgentReads
+      items: items
+      tracker: tracker
+      factory: current
+      named: named
+      pulls: urls
+      off: (settings permissions toolsOffFor: spec worker)
+    reads isEmpty ifTrue: [^spec]
+    // `RunAttempt deskFor:` says so in the log.
+    (AgentReads isTakenBy: spec mcpServers) ifTrue: [^spec withReads: reads]
+    spec withReads: reads
+      |> withSystemPrompt: "{spec systemPrompt ifNil: [""]}\n\n{reads forPrompt}"
+
   launch: x :: SendTurn -> Nil =>
     made := self specFor: x worker run: (self runIdFor: x)
     made isError ifTrue: [^self waitFor: made error]
-    spec := made unwrap
+    spec := self withReads: made unwrap
     self.entered := false
     self.resuming ifTrue: [
       // The worker may have got another harness since.
