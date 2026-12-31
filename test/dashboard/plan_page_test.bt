@@ -1,0 +1,288 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// The row *Plan* in Details and the page with a plan, for each way that a plan can go.
+TestCase subclass: PlanPageTest
+  field: fx = nil
+
+  setUp =>
+    self.fx := DashboardFixture create
+    self
+
+  tearDown =>
+    self.fx close
+    self
+
+  // --- The blueprint ---
+  result: kind to: ways =>
+    #{
+      "gives" => kind,
+      "verdicts" => (ways collect: [:way |
+        {name, to} := way
+        #{"name" => name, "stage" => to, "gate" => nil, "when" => "It is {name}."}
+      ]
+      )
+    }
+
+  leaf: name gives: kind to: ways with: more =>
+    edges := ways collect: [:way |
+      {word, to} := way
+      #(to, "It is {word}.")
+    ]
+    GraphFixture
+      leaf: name
+      worker: "w"
+      to: edges
+      with: (#{"result" => (self result: kind to: ways)} merge: more)
+
+  /// `plan`, then `code`, which can send it back.
+  blueprint => self blueprint: 1
+
+  blueprint: approvals =>
+    self stages: #(
+      self
+        leaf: "plan"
+        gives: "plan"
+        to: #({"ready", "code"}, {"unwanted", "end"})
+        with: (approvals =:= 0 ifTrue: [#{}] ifFalse: [#{"approvals" => approvals}]),
+      self leaf: "code" gives: "commits" to: #({"done", "end"}, {"unclear", "plan"}) with: #{}
+    )
+
+  stages: stages =>
+    scope := (BlueprintCodec decode: (GraphFixture scope: "w" start: "plan" stages: stages)) unwrap
+    BlueprintCodec encodeNew: scope
+
+  // --- The events ---
+  created => self created: self blueprint
+
+  created: data =>
+    JournalEvent taskCreated: "manual" prompt: "Mend it" target: "w" blueprint: data
+
+  go: from to: to => self go: from to: to because: "the verdict `ready`"
+
+  go: from to: to because: why =>
+    #(
+      (JournalEvent transitionChosen: from to: to reason: why),
+      (JournalEvent stageEntered: to attempt: 1)
+    )
+
+  plan: text =>
+    JournalEvent stageCompleted: "plan" outputs: #{"text" => text, "verdict" => "ready"}
+
+  /// A plan about which a person is asked.
+  asked: text =>
+    #(
+      self plan: text,
+      (JournalEvent gateOpened: "plan" gate: "approval" prompt: "May it go on?" reason: nil)
+    )
+
+  says: text => self says: text by: "ann"
+
+  says: text by: who =>
+    JournalEvent gateAnswered: "approval" answer: text who: who through: "a test"
+
+  first: text => (self go: "start" to: "plan") ++ (self asked: text)
+
+  saved: outputs =>
+    JournalEvent itemWritten: "plan" what: #plan item: "gitlab.com:group/app#58" outputs: outputs
+
+  report =>
+    (ItemJob reportOf: "gitlab.com:group/app#58")
+      withUrl: "https://gitlab.com/group/app/-/issues/58"
+
+  keep: events =>
+    File deleteAll: self.fx journalDir
+    File mkdirAll: self.fx journalDir
+    self.fx write: "t-1" events: events
+
+  // --- What is on the pages ---
+  page: path =>
+    answer := self.fx get: path
+    self assert: answer status equals: 200
+    answer body
+
+  /// What stands in Details beside `name`, or nil.
+  row: name =>
+    parts := (self page: "/tasks/t-1") split: "<dt>{name}</dt><dd>"
+    parts size =:= 1 ifTrue: [nil] ifFalse: [(parts last split: "</dd>") first]
+
+  /// The row of a plan that says `words`, and `more`.
+  assertRow: words with: more =>
+    self
+      assert: (self row: "Plan")
+      equals: "<div><a href=""/tasks/t-1/plan"">Read the plan</a>, {words}</div>{more}"
+
+  assertRow: words => self assertRow: words with: ""
+
+  has: html all: parts =>
+    parts do: [:part | (html includesSubstring: part) ifFalse: [self fail: "no {part} in {html}"]]
+
+  // --- How it stands ---
+  testWithoutAPlanThereIsNoRow =>
+    self keep: #(self created) ++ (self go: "start" to: "plan")
+    self assert: (self row: "Plan") equals: nil
+    self assert: (self.fx get: "/tasks/t-1/plan") status equals: 404
+
+  testAPlanWaitsAndIsApproved =>
+    waits := #(self created) ++ (self first: "Change **a.txt**.\n\n<b>Now</b>")
+    self keep: waits
+    self assertRow: "waits for your yes"
+    html := self page: "/tasks/t-1/plan"
+    self
+      has: html
+      all: #(
+        "<b>Waits for your yes</b> From stage plan", "<p>Change <strong>a.txt</strong>.</p>",
+        "&lt;b&gt;Now&lt;/b&gt;"
+      )
+    self deny: (html includesSubstring: "Other plans")
+    self keep: waits ++ #(self says: "yes") ++ (self go: "plan" to: "code")
+    self assertRow: "approved by ann"
+    // Nobody can tell who it was without a login.
+    self keep: waits ++ #(self says: "yes" by: (Asker unnamedThrough: "the page") who)
+    self assertRow: "approved"
+
+  testAnAnswerInOwnWordsIsReadFirst =>
+    said := #(self created) ++ (self first: "One.") ++ #(self says: "Fine, do that")
+    self keep: said
+    self assertRow: "not approved yet"
+    self keep: said ++ (self go: "plan" to: "code")
+    self assertRow: "approved by ann"
+    self keep: said ++ (self go: "plan" to: "plan")
+    self assertRow: "not approved"
+
+  testItTakesAsManyAsTheDefinitionSays =>
+    one := #(self created: (self blueprint: 2)) ++ (self first: "One.") ++ #(self says: "yes")
+    self keep: one
+    self assertRow: "waits for your yes"
+    self keep: one ++ #(self says: "yes" by: "bob")
+    self assertRow: "approved by ann, bob"
+
+  /// The link goes to the one that counts, and the others are on that page.
+  testANewerPlanReplacesAnEarlierOneOnceItIsApproved =>
+    both := #(self created) ++ (self first: "The first.") ++ #(self says: "yes")
+      ++ (self go: "plan" to: "code") ++ (self go: "code" to: "plan") ++ (self asked: "The second.")
+    self keep: both
+    self assertRow: "waits for your yes"
+    html := self page: "/tasks/t-1/plan"
+    self
+      has: html
+      all: #("The second.", "Other plans of this task", "/tasks/t-1/plan/4""", ", approved by ann")
+    self keep: both ++ #(self says: "yes")
+    self assertRow: "approved by ann"
+    self has: (self page: "/tasks/t-1/plan") all: #("The second.", ", replaced")
+    self has: (self page: "/tasks/t-1/plan/4") all: #("The first.", "<b>Replaced</b>")
+    #("5", "0", "x", "99999999")
+      do: [:n | self assert: (self.fx get: "/tasks/t-1/plan/{n}") status equals: 404]
+
+  /// Else the earlier one would seem to count no longer, though the work goes by it.
+  testAPlanThatIsNotApprovedReplacesNone =>
+    self keep: #(self created) ++ (self first: "The first.") ++ #(self says: "yes")
+      ++ (self go: "plan" to: "code") ++ (self go: "code" to: "plan") ++ (self asked: "The second.")
+      ++ #(
+        self says: Approvals drop,
+        (JournalEvent transitionChosen: "plan" to: "end" reason: "dropped")
+      )
+    self
+      has: (self page: "/tasks/t-1/plan")
+      all: #("The first.", "<b>Approved by ann</b>", ", not approved")
+
+  testAPlanThatNobodyHasToApprove =>
+    made := #(self created: (self blueprint: 0)) ++ (self go: "start" to: "plan")
+      ++ #(self plan: "One.")
+    self keep: made
+    self assertRow: "not approved yet"
+    self keep: made ++ (self go: "plan" to: "code")
+    self assertRow: "approved without a person"
+
+  /// A stage of its own asks, and a small task may leave that out.
+  testAnApprovalInAStageOfItsOwn =>
+    stages := #(
+      self leaf: "plan" gives: "plan" to: #({"ready", "look"}, {"small", "code"}) with: #{},
+      self
+        leaf: "look"
+        gives: "findings"
+        to: #({"good", "code"}, {"bad", "plan"})
+        with: #{"approvals" => 1},
+      self leaf: "code" gives: "commits" to: #({"done", "end"}) with: #{}
+    )
+    made := #(self created: (self stages: stages)) ++ (self go: "start" to: "plan")
+      ++ #(self plan: "One.")
+    asks := made ++ (self go: "plan" to: "look")
+      ++ #(
+        (JournalEvent stageCompleted: "look" outputs: #{"text" => "Good.", "verdict" => "good"}),
+        (JournalEvent gateOpened: "look" gate: "approval" prompt: "Go on?" reason: nil)
+      )
+    self keep: asks
+    self assertRow: "waits for your yes"
+    self has: (self page: "/tasks/t-1/plan") all: #("One.")
+    self keep: asks ++ #(self says: "yes")
+    self assertRow: "approved by ann"
+    left := SkippedStage new: #{
+      #stage => "look",
+      #approvals => 1,
+      #from => "plan",
+      #to => "code",
+      #condition => (WayCondition new: #{#files => 2, #lines => 40})
+    }
+    way := JournalEvent
+      kind: #WayChosen
+      data: #{
+        "stage" => "plan",
+        "result" => "small",
+        "way" => 1,
+        "to" => "code",
+        "closed" => #(),
+        "skipped" => left asRecord
+      }
+    self keep: made ++ #(way) ++ (self go: "plan" to: "code")
+    self assertRow: "approved without a person: at most 2 files and 40 lines"
+
+  // --- Where it is saved ---
+  testWhereItIsSaved =>
+    approved := #(self created) ++ (self first: "One.") ++ #(self says: "yes")
+    url := "https://gitlab.com/group/app/-/issues/58"
+    self keep: approved ++ #(self saved: (self report with: "the plan") outputs)
+    self
+      assertRow: "approved by ann"
+      with: "<div>Saved {Html link: "at the work item" at: url}</div>"
+    // The row of the work item doesn't say it again.
+    self deny: ((self row: "Work item") includesSubstring: "plan")
+    note := "{url}#note_3"
+    self keep: approved
+      ++ #(self saved: ((self report with: "a comment with the plan") withComment: note) outputs)
+    self assertRow: "approved by ann" with: "<div>Saved {Html link: "as a comment" at: note}</div>"
+    self deny: ((self row: "Work item") includesSubstring: "note_3")
+    self keep: approved
+      ++ #(
+        self saved: (self report
+          without: "the plan was not saved, as the work item is closed or gone"
+        ) outputs
+      )
+    self
+      assertRow: "approved by ann"
+      with: "<div><span class=""problem"">Not saved:</span> the work item is closed or gone</div>"
+    self deny: ((self row: "Work item") includesSubstring: "Not written")
+
+  /// A stage of the definition writes it to Linear.
+  testAPlanInACommentOnALinearIssue =>
+    url := "https://linear.app/acme/issue/ENG-7"
+    outputs := (TrackerReport tracker: "Linear" issue: "ENG-7") withUrl: url
+      |> with: "a comment with the plan"
+      |> with: "the status: Todo -> Doing"
+      |> withComment: "{url}#c"
+    self keep: #(self created) ++ (self first: "One.") ++ #(self says: "yes")
+      ++ #(JournalEvent stageCompleted: "code" outputs: outputs outputs)
+    self
+      assertRow: "approved by ann"
+      with: "<div>Saved {Html link: "as a comment" at: "{url}#c"}</div>"
+    issue := self row: "Linear issue"
+    self has: issue all: #("Todo → Doing")
+    self deny: (issue includesSubstring: "plan")
+
+  /// On a phone Details are below the rest, and those two are looked for most.
+  testTheWorkItemAndThePlanAreFirst =>
+    self keep: #(self created) ++ (self first: "One.") ++ #(self says: "yes")
+      ++ #(self saved: (self report with: "the plan") outputs)
+    names := ((self page: "/tasks/t-1") split: "<dt>") rest
+      collect: [:part | (part split: "</dt>") first]
+    self assert: (names take: 3) equals: #("Work item", "Plan", "Status")
