@@ -684,7 +684,7 @@ GitLab doesn't document this, and nobody has tried it yet. If it is otherwise, t
 | `idle` and `finished` are the end of a round | A session that goes on after that would be looked at too early. Its merge request then has other commits later, and the wait for the pull request sees them |
 | A session that is over without a merge request or a commit has not done the task | *Try again* looks once more before it starts a new one |
 | A session that is over takes a message, and adds to the same merge request | The task needs you, and *Try again* starts a new session |
-| Up to two minutes after a message GitLab may still say that the session is over, and after its end not yet show the new commit | If it takes longer, the task says that there is no new commit. *Try again* looks once more first |
+| Up to two minutes after a message GitLab may still say that the session is over, and after its end not yet show the new commit. Until then a new commit counts only if Willow has seen the session at work since | If it takes longer, the task says that there is no new commit. *Try again* looks once more first |
 | A new session can go on with a merge request that is there | If it opens another one or adds nothing, the task needs you |
 | GitLab Duo doesn't rewrite commits that are there | Willow takes nothing, and the task needs you |
 | Commits have the person as committer, by name or address, and one other account as author | Willow names the commit and takes nothing until you choose *Try again* |
