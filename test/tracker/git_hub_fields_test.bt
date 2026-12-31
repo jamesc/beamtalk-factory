@@ -1,0 +1,347 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// What a `TrackerJob` writes to the fields of an issue on GitHub, and what the check `issue` finds
+/// there, with a server that stands in for it.
+GitHubServerCase subclass: GitHubFieldsTest
+  field: book = nil
+
+  class variable => "FACTORY_TEST_HUB_FIELDS_KEY"
+
+  table => #factoryGitHubFieldsSeen
+
+  setUp =>
+    System setEnv: self class variable value: self class token
+    self.book := HubFieldBook spawn
+    self
+
+  tearDown =>
+    self.book stop
+    self
+
+  name => "github.com:acme/shop#12"
+
+  stepAt: hub entry: more =>
+    p := TrackerPermission new: (#{#token => self class variable, #team => "acme/shop"} merge: more)
+    TrackerStep new: #{
+      #worker => TrackerStep ownWorker,
+      #permission => p,
+      #tracker => (GitHubIssues hub: hub path: "acme/shop" by: p),
+      #task => "fix-1",
+      #root => "/tmp",
+      #waits => #(1, 1)
+    }
+
+  order: more duplicate: isDuplicate =>
+    base := #{#issue => self name, #seenLabels => #("old")}
+    IssueOrder new: #{
+      #issue => self name,
+      #proposal => (IssueProposal new: (base merge: more)),
+      #isDuplicate => isDuplicate
+    }
+
+  /// The part `issue` of the outputs, for a proposal and what the operator allows.
+  run: more entry: entry => self run: more entry: entry duplicate: false
+
+  run: more entry: entry duplicate: isDuplicate =>
+    {outputs, seen} := self
+      with: (HubFieldBook pagesOf: self.book)
+      ask: [:hub |
+        {#told, told} := TrackerJob spawn
+          run: (self stepAt: hub entry: entry)
+          order: (self order: more duplicate: isDuplicate)
+        told
+      ]
+    self deny: (outputs printString includesSubstring: self class token)
+    // The status is only in this version of the interface.
+    self
+      assert: (seen allSatisfy: [:each |
+        {_, headers, _} := each
+        headers printString includesSubstring: "2026-03-10"
+      ]
+      )
+    outputs at: "issue"
+
+  run: more => self run: more entry: #{}
+
+  testGitHubsOwnStatusAndLabels =>
+    self.book status: "Backlog"
+    wanted := #{
+      #seenStatus => "Backlog",
+      #status => "in progress",
+      #addLabels => #("Bug", "size: S"),
+      #removeLabels => #("old")
+    }
+    found := self run: wanted
+    self
+      assert: (found at: "failed")
+      equals: #()
+    self
+      assert: (found at: "written")
+      equals: #(
+        "the status: Backlog -> In progress", "the label 'bug' added", "the label 'size: S' added",
+        "the label 'old' removed"
+      )
+    self
+      assert: self.book writes
+      equals: #("labels bug,size: S", "without old", #{"status" => "In progress"})
+    again := self run: wanted
+    self assert: (again at: "written") equals: #()
+    self assert: self.book writes size equals: 3
+
+  /// Not one that closes the issue.
+  testOnlyAnOpenStatus =>
+    self.book status: "Backlog"
+    #("Done", "Not planned", "Duplicate", "Else") do: [:name |
+      found := self run: #{#seenStatus => "Backlog", #status => name}
+      self
+        assert: (found at: "failed")
+        equals: #(
+          "there is no status '{name}' that the service could set; there are Draft, Backlog, Todo, In progress, In review"
+        )
+    ]
+    self assert: self.book writes equals: #()
+
+  /// By the events of the issue. Of its own status it isn't asked.
+  testWhoGaveItTheStatus =>
+    event := [:kind :label :who |
+      #{"event" => kind, "label" => #{"name" => label}, "actor" => #{"login" => who}}
+    ]
+    events := #(
+      event value: "labeled" value: "status: Doing" value: "gus",
+      event value: "unlabeled" value: "status: Doing" value: "eve",
+      event value: "labeled" value: "status: Doing" value: "ann",
+      event value: "labeled" value: "bug" value: "gus",
+      #{"event" => "assigned", "actor" => #{"login" => "gus"}}
+    )
+    at := "GET /repos/acme/shop/issues/12/events?per_page=100&page=1"
+    rule := LabelRule new: #{#name => "status", #prefix => "status: "}
+    self.book labels: #("status: Doing")
+    asked := #({events, #{"status" => rule}}, {#(), #{"status" => rule}}, {events, #{}})
+    who := asked collect: [:each |
+      {found, labels} := each
+      {name, _} := self
+        with: ((HubFieldBook pagesOf: self.book) at: at put: found)
+        ask: [:hub |
+          tracker := (self stepAt: hub entry: #{#labels => labels}) tracker
+          issue := (tracker issue: self name mark: "" token: self class token) unwrap
+          (tracker whoMoved: issue token: self class token) unwrap
+        ]
+      name
+    ]
+    self assert: who equals: #("ann", nil, nil)
+
+  testLabelsThatAreTheStatus =>
+    self.book labels: #("old", "status: Todo")
+    rule := LabelRule new: #{#name => "status", #prefix => "status: "}
+    found := self
+      run: #{
+        #seenStatus => "status: Todo",
+        #seenLabels => #("old", "status: Todo"),
+        #status => "status: Doing"
+      }
+      entry: #{#labels => #{"status" => rule}}
+    self assert: (found at: "failed") equals: #()
+    self assert: self.book labels sort equals: #("old", "status: Doing")
+
+  testARepositoryWithoutStatus =>
+    found := self run: #{#seenStatus => "open", #status => "Todo", #addLabels => #("bug")}
+    self
+      assert: (found at: "written")
+      equals: #("the label 'bug' added")
+    self
+      assert: (found at: "failed")
+      equals: #("there is no status 'Todo' that the service could set; there are open")
+
+  /// GitHub would make one of each unknown name.
+  testNoLabelIsMade =>
+    before := self.book known
+    found := self run: #{#addLabels => #("unknown", "../x")}
+    self
+      assert: (found at: "failed")
+      equals: #("there is no label 'unknown'", "there is no label '../x'")
+    self
+      assert: {self.book known, self.book writes}
+      equals: {before, #()}
+
+  /// Between the look and the write. It is looked at anew, and the change stays.
+  testLabelsThatAPersonChangesMeanwhile =>
+    self.book next: #("P1")
+    found := self run: #{#addLabels => #("bug")}
+    self assert: ((found at: "failed") first includesSubstring: "Someone has changed them")
+    self assert: {self.book labels, self.book writes} equals: {#("P1"), #()}
+
+  testAnAnswerThatGotLostIsNotWrittenTwice =>
+    self.book status: "Todo"
+    self.book faults: #(#lost, #lost)
+    found := self run: #{#seenStatus => "Todo", #status => "In review", #addLabels => #("bug")}
+    self assert: self.book writes equals: #("labels bug", #{"status" => "In review"})
+    self assert: {self.book status, self.book labels sort} equals: {"In review", #("bug", "old")}
+    self deny: ((found at: "failed") anySatisfy: [:l | l includesSubstring: "no status"])
+
+  testARefusal =>
+    self.book faults: #(#refused)
+    found := self run: #{#addLabels => #("bug"), #removeLabels => #("old")}
+    // The rest is done all the same, and the page says both.
+    self assert: (found at: "written") equals: #("the label 'old' removed")
+    self assert: ((found at: "failed") first includesSubstring: "Resource not accessible")
+
+  /// Without this, the next try would take the service's own first half for the change of a person.
+  testHalfOfTheLabels =>
+    self.book faults: #(#none, #down)
+    found := self run: #{#addLabels => #("bug"), #removeLabels => #("old")}
+    self assert: (found at: "failed") equals: #()
+    self assert: self.book labels equals: #("bug")
+
+  /// While the service writes the labels.
+  testAStatusThatAPersonChangesMeanwhile =>
+    #("In review", nil) do: [:name |
+      self.book status: "Todo"
+      self.book labels: #("old")
+      self.book meanwhile: name
+      found := self run: #{#seenStatus => "Todo", #status => "In progress", #addLabels => #("bug")}
+      self assert: (found at: "written") equals: #("the label 'bug' added")
+      self assert: ((found at: "failed") first includesSubstring: "Someone has changed it")
+    ]
+    self
+      assert: {self.book condition, self.book writes}
+      equals: {"closed", #("labels bug", "labels bug")}
+
+  /// In GitHub's field, and only where there is none.
+  testThePriority =>
+    denied := self run: #{#priority => "High"}
+    self assert: ((denied at: "failed") first includesSubstring: "setPriority: true")
+    entry := #{#setsPriority => true}
+    found := self run: #{#priority => "high"} entry: entry
+    self
+      assert: {found at: "failed", found at: "written"}
+      equals: {#(), #("the priority: none -> High")}
+    self run: #{#priority => "Low"} entry: entry
+    self assert: self.book writes equals: #("priority 4 High")
+
+  testAPriorityThatCannotBeSet =>
+    entry := #{#setsPriority => true}
+    missing := self run: #{#priority => "Medium"} entry: entry
+    self
+      assert: (missing at: "failed")
+      equals: #(
+        "the priority is not set: the issue field Priority of acme has no Medium",
+        "the priority Medium was written, but it is none now"
+      )
+    self.book withoutFields
+    none := self run: #{#priority => "High", #addLabels => #("bug")} entry: entry
+    self assert: (none at: "written") equals: #("the label 'bug' added")
+    self assert: ((none at: "failed") first includesSubstring: "no issue fields of acme")
+
+  /// If GitHub doesn't show the priority, there may be one.
+  testAPriorityThatCannotBeRead =>
+    self.book priority: "Urgent"
+    self.book hidePriority
+    found := self run: #{#priority => "Low"} entry: #{#setsPriority => true}
+    self assert: ((found at: "failed") first includesSubstring: "Resource not accessible")
+    self assert: {self.book priority, self.book writes} equals: {"Urgent", #()}
+
+  testAPriorityByLabels =>
+    rule := LabelRule new: #{#name => "priority", #oneOf => #("P1", "P2")}
+    self run: #{#priority => "P1"} entry: #{#labels => #{"priority" => rule}, #setsPriority => true}
+    self assert: self.book writes equals: #("labels P1")
+
+  testTheAssigneeOnlyIfThereIsNone =>
+    found := self run: #{} entry: #{#assignee => "@Ann"}
+    self assert: (found at: "written") equals: #("the assignee: nobody -> ann")
+    self.book people: #("gus")
+    self run: #{} entry: #{#assignee => "Ann"}
+    self assert: self.book writes equals: #("assignee ann")
+    self.book people: #()
+    other := self run: #{} entry: #{#assignee => "eve"}
+    self assert: ((other at: "failed") first includesSubstring: "login 'eve'")
+
+  testADuplicate =>
+    self.book status: "Todo"
+    wanted := #{#duplicateOf => "github.com:acme/shop#7"}
+    self run: wanted
+    self assert: self.book writes equals: #()
+    found := self run: wanted entry: #{} duplicate: true
+    self
+      assert: (found at: "failed")
+      equals: #()
+    self
+      assert: self.book writes
+      equals: #(#{"state" => "closed", "state_reason" => "duplicate", "duplicate_issue_id" => 7007})
+    again := self run: wanted entry: #{} duplicate: true
+    self assert: (again at: "failed") equals: #()
+    self assert: self.book writes size equals: 1
+
+  /// The label that the service has just written is no change of somebody else.
+  testADuplicateWithALabel =>
+    found := self
+      run: #{#duplicateOf => "github.com:acme/shop#7", #addLabels => #("bug")}
+      entry: #{}
+      duplicate: true
+    self assert: (found at: "failed") equals: #()
+    self assert: (found at: "written") size equals: 2
+    self assert: self.book writes size equals: 2
+
+  testNoDuplicateOfAPullRequestOrOfItself =>
+    #("github.com:acme/shop#35", "github.com:acme/shop#12", "github.com:acme/shop#99")
+      do: [:other |
+        found := self run: #{#duplicateOf => other} entry: #{} duplicate: true
+        self assert: (found at: "failed") size equals: 1
+      ]
+    self assert: self.book writes equals: #()
+
+  testAClosedOneIsNotTouched =>
+    self.book close
+    found := self run: #{#addLabels => #("bug")} entry: #{#assignee => "Ann"}
+    self assert: ((found at: "failed") first includesSubstring: "closed")
+    self assert: self.book writes equals: #()
+
+  // --- The check `issue` ---
+  testTheCheckOfTheFields =>
+    rule := LabelRule new: #{#name => "size", #prefix => "size: "}
+    entry := #{#assignee => "Ann", #labels => #{"size" => rule}}
+    check := [:more |
+      {result, _} := self
+        with: (HubFieldBook pagesOf: self.book)
+        ask: [:hub |
+          {#done, done} := IssueCheckJob spawn
+            run: (self stepAt: hub entry: entry)
+            check: (IssueCheck labels: #("size") priority: false assignee: true)
+            order: (self order: more duplicate: false)
+          done
+        ]
+      result
+    ]
+    self assert: (check value: #{#addLabels => #("size: S")}) result equals: #passed
+    self assert: (check value: #{}) hasFailed
+    self assert: self.book writes equals: #()
+
+  // --- What an agent gets to know ---
+  standing: entry =>
+    {lines, _} := self
+      with: (HubFieldBook pagesOf: self.book)
+      ask: [:hub |
+        GitHubItem new: #{
+          #hub => hub,
+          #item => (HostItem in: self name) first,
+          #token => self class token,
+          #tracker => (TrackerPermission new: (#{#token => "A", #team => "acme/shop"} merge: entry))
+        }
+          |> standing
+      ]
+    lines join: "\n"
+
+  testAnAgentGetsToKnowWhatThereIs =>
+    self.book status: "Todo"
+    self.book priority: "Low"
+    text := self standing: #{#setsPriority => true}
+    #(
+      "Status: Todo", "that Willow can set: Draft, Backlog, Todo, In progress, In review",
+      "Labels: old", "Labels that there are: old, bug", "Priority: Low",
+      "Priorities that Willow can set, if there is none: Urgent, High, Medium, Low"
+    )
+      do: [:part | self assert: (text includesSubstring: part)]
+    self deny: ((self standing: #{}) includesSubstring: "Priority")
+    self.book hidePriority
+    hidden := self standing: #{#setsPriority => true}
+    self assert: (hidden includesSubstring: "Priority: unknown, as it could not be read")
