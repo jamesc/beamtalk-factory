@@ -3,6 +3,10 @@
 
 /// GitLabMerge — carries out a `MergeOrder` on GitLab, as `GitHubMerge` does on GitHub.
 ///
+/// If the project has merge trains, it is put on the train of its target branch, if the permission
+/// says so, and never merged past that. GitLab takes no message for the commit there, and deletes
+/// the branch as the merge request says. What becomes of it `GitLabTrain` sees.
+///
 /// Whether commits are rebased is a setting of the project there and no part of an order.
 typed Value subclass: GitLabMerge
   field: hub :: GitLab
@@ -17,20 +21,28 @@ typed Value subclass: GitLabMerge
     done := self settledBy: mr
     done isNil ifFalse: [^done]
     (self.hub conflictIn: mr) =:= #yes ifTrue: [^MergeAnswer state: #conflict]
-    held := self held
+    project := (self api ask: #get path: self.project body: "" token: self.token) unwrap
+    isTrain := GitLabTrain isIn: project
+    held := self heldIn: project isTrain: isTrain
     held isNil ifFalse: [^held]
     // The questions to GitLab took a while, and an order can't name the target branch.
     now := self pull
     last := self settledBy: now
     last isNil ifFalse: [^last]
-    // Whatever else it says, also something that a later GitLab adds, is no leave to merge.
-    (ForgeJson text: "detailed_merge_status" in: now) =:= "mergeable" ifFalse: [
+    // Whatever else it says, also something that a later GitLab adds, is no leave to merge. A train
+    // brings the branch up to date itself.
+    status := ForgeJson text: "detailed_merge_status" in: now
+    fits := status =:= "mergeable" or: [isTrain and: [status =:= "need_rebase"]]
+    fits ifFalse: [
       ^MergeAnswer waits: "GitLab still works out whether it can be merged" isForPerson: false
     ]
+    isTrain ifTrue: [self board: now] ifFalse: [self mergeNow: now]
+
+  mergeNow: mr :: JsonValue -> MergeAnswer =>
     sent := self api
       ask: #put
       path: "{self.path}/merge"
-      body: (Json generate: (self body: now))
+      body: (Json generate: (self body: mr))
       token: self.token
     sent match: [
       Result ok: answer ->
@@ -39,6 +51,36 @@ typed Value subclass: GitLabMerge
           ifFalse: [MergeAnswer waits: "GitLab is still merging it" isForPerson: false];
       Result error: e -> e kind =:= #argument_error ifTrue: [self refused: e] ifFalse: [e signal]
     ]
+
+  /// Without `auto_merge`, with which GitLab would go on by itself once something has changed that
+  /// nobody has looked at.
+  board: mr :: JsonValue -> MergeAnswer =>
+    isSquash := self.order permission method =:= #squash
+    // GitLab only takes in that commits are to be squashed, and not that they aren't.
+    (isSquash not and: [(ForgeJson at: #("squash") in: mr) =:= true]) ifTrue: [
+      ^MergeAnswer
+        waits: "the permissions say `method: {self.order permission method}`, but the merge request has *Squash commits* ticked. Change one of the two"
+        isForPerson: true
+    ]
+    number := (self.order url split: "/") last
+    sent := self api
+      ask: #post
+      path: "{self.project}/merge_trains/merge_requests/{number}"
+      body: (Json generate: #{"sha" => self.order commit, "squash" => isSquash})
+      token: self.token
+    sent match: [
+      Result ok: _ -> MergeAnswer state: #boarded;
+      Result error: e ->
+        e kind =:= #argument_error ifTrue: [self refused: e] ifFalse: [self unsure: e]
+    ]
+
+  /// No answer, or an error in GitLab itself: the order may have been carried out. If it wasn't, a
+  /// person hears of it, and it isn't given again without them.
+  unsure: e :: Exception -> MergeAnswer =>
+    MergeAnswer new: #{
+      #state => #maybeBoarded,
+      #why => "GitLab hasn't said whether it is on the merge train: {e hint ifNil: [e message]}"
+    }
 
   api -> ForgeApi => self.hub api
 
@@ -61,12 +103,11 @@ typed Value subclass: GitLabMerge
     (commit =:= self.order commit and: [base =:= self.order base]) ifTrue: [^nil]
     MergeAnswer new: #{#state => #changed, #commit => commit, #base => base}
 
-  /// Why GitLab's rules don't let it be merged now, or nil.
-  held -> MergeAnswer | Nil =>
-    project := (self api ask: #get path: self.project body: "" token: self.token) unwrap
-    (ForgeJson at: #("merge_trains_enabled") in: project) =:= true ifTrue: [
+  /// Why GitLab's rules don't let it be merged now, or nil. `project` has the project's settings.
+  heldIn: project :: JsonValue isTrain: isTrain :: Boolean -> MergeAnswer | Nil =>
+    (isTrain and: [self.order permission mergeTrain not]) ifTrue: [
       ^MergeAnswer
-        waits: "the project has merge trains, which Willow can't use. Add the merge request to the train on GitLab"
+        waits: "the project has merge trains, and the permissions don't let Willow use them. Add the merge request to the train on GitLab, or set `mergeTrain: true` below `merge`"
         isForPerson: true
     ]
     isRebase := self.order permission method =:= #rebase

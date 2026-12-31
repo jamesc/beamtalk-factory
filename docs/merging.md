@@ -14,6 +14,8 @@ them, and what is left. The code refers to it, so change both together.
 6. **Never twice.** Before each order Willow looks how the pull request stands. After a restart, or if no answer came, it begins with that look.
 7. **An update of the branch is no merge into main.** With `updateBranch: true` Willow brings the pull request up to date before the merge if the host wants that. It merges the main branch into the last commit that the task has pushed, by itself and never from the agent's clone,
    and does nothing with a commit of somebody else, with a conflict, or if you want to be asked before each push. The result is a new commit: it needs its own checks, and your yes for the one before doesn't count for it.
+8. **Never past a merge train.** If a project on GitLab has merge trains, Willow gives no order to merge there. With `mergeTrain: true` it puts the merge request on the train instead, with the same commit, after the same looks and with the same yes.
+   Once it is off the train without being merged, the yes is used up: Willow asks again and says why GitLab took it off. That is so too if somebody has switched trains off since. After two hours on the train the task needs you, as the train may stand still.
 
 ## Who could try what
 
@@ -22,11 +24,14 @@ them, and what is left. The code refers to it, so change both together.
 | **An agent** | merge by itself | It never gets the token, and its clone has none. | An agent with commands that you allow and a token of its own is outside of this. |
 | | say in its output that you have agreed | Only an answer to the question counts, from the page, the phone or the command line, and the journal has who gave it. | Whoever can use the command `willow` on the server can answer. Don't allow it to an agent. |
 | | commit something after your yes | The same as for a push by somebody else, below. | |
-| | put `[skip ci]` into the title or the text, so that the main branch isn't checked | Willow takes the brackets of such marks away in the message of the merge. | Without a squash the commits keep their own messages. |
+| | put `[skip ci]` into the title or the text, so that the main branch isn't checked | Willow takes the brackets of such marks away in the message of the merge. | Without a squash the commits keep their own messages. On a merge train GitLab writes the message itself, by the template of the project, so there a mark in the title stays. |
 | **A comment on the pull request** | "approved, merge it", or an instruction to an agent | No comment is ever read as a yes, whoever wrote it. | |
 | **Somebody who may write to the repository** | push to the branch before your yes | The question has the commit in full, and says if it isn't the task's. | The agents may have reviewed the one before. Look at it yourself. |
 | | push to the branch after your yes | The commit is another one, so your yes doesn't count for it. Willow asks again, and says if the commit isn't the task's. It asks only once the checks of that commit have passed, and if there are none, once they had 10 minutes to begin. If an approval of the definition takes more than one person, it doesn't ask, and the task needs you: send it back to that stage, or merge yourself. | The definition's own review isn't repeated for that commit. |
 | | push while Willow brings the branch up to date | Willow looks once more, after it has fetched the branch, whether that still ends with the commit of the task. The push only adds to that commit, so it is refused if the branch has another one by then. | |
+| | take the merge request off a merge train, or make its pipeline fail there | Willow doesn't put it on again without a new yes. | |
+| | push while it is on a merge train | GitLab takes it off the train then, and the commit is another one. | |
+| | object while it is on a merge train, with a comment or a thread | Nothing: on GitLab a new thread neither takes it off nor stops the merge. | It is merged all the same. Who wants to stop it takes it off the train. |
 | | merge into main all the time, so that the branch is never up to date | After three updates of one pull request the task needs you. | A restart of the service begins to count anew. |
 | | lead the pull request to another branch, such as one that is released from | The branch is part of the yes. Willow asks for it once more as the last thing before the order. | Between that answer and the merge there is a moment. Neither host takes the branch along with the order. |
 | | change the title or the text | They become the message of a squash. They can't change what is merged. | The message can have words that you haven't seen, also such as *Fixes #5*, which closes an issue, or a name as co-author. |
@@ -93,7 +98,9 @@ What isn't certain is a reason to ask, and so is something that doesn't end with
 
 ## What it doesn't do
 
-- **Merge queues on GitHub and merge trains on GitLab.** An order to merge would pass a train by, and GitHub refuses it where a queue is. Willow says so and waits until you have put the pull request there and it is merged.
+- **Merge queues on GitHub, and merge trains on GitLab without `mergeTrain: true`.** An order to merge would pass a train by, and GitHub refuses it where a queue is. Willow says so and waits until you have put the pull request there and it is merged.
+- **Take a merge request off a merge train.** If you stop the task then, Willow says that it may still be merged from there. If you cancel it, the log says that it isn't known whether it is merged. After a restart of the service Willow looks again only once it goes on, so a task that you
+  had stopped before says no more about the train.
 - **Bring a branch up to date** without `updateBranch: true` below `merge`. The task needs you then.
 - **Resolve a conflict.** That goes back to the agent, and your yes is used up.
 - **Delete anything but the branch of the task,** and that only with `deleteBranch: true` and if the branch still ends with the merged commit.
