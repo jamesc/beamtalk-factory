@@ -94,6 +94,15 @@ them, so that you find one from the other.
 | you | whoever looks at the page. Somebody else has the part of the login before the `@`, or all of it if two would look the same; *someone* if nobody signed in | `who` |
 | triage: look | a part, always with the stage that it is in | `look` |
 | message | what Willow sends to a phone. Not *notification* | `phones` |
+| *6 of the last 10 tasks needed only your approval* | how many of the last finished tasks got through without anything else from a person. A failed or cancelled one didn't | `src/needs` |
+| *Needed a person twice* | how often that was so for one task, on its page once it has ended | `TaskNeeds` |
+| Missing access or program | cause: a program, a key, a login, a container or an MCP server wasn't there, or access was refused | `right` |
+| Missing information | cause: an agent had to be told something, by an instruction or since it couldn't go on | `information` |
+| Check failed for an outside reason | cause: a check that the task didn't break, such as an entry check, one that couldn't run or a red main branch | `check` |
+| Conflict with main, Waited too long, Token limit | causes: no merge without a person; no result in time from a pull request, a pipeline or GitLab Duo; the tokens were used up | `conflict`, `wait`, `tokens` |
+| Wrong result | cause: a check failed too often, or a person or the foreman didn't accept the work | `result` |
+| Question | cause: an agent asked, or Willow asked something that the definition doesn't have | `question` |
+| Other reason | cause: none of these, or the full log doesn't say it | `other` |
 | Home | the first page: what needs you, what is in progress and what has ended | `/` |
 | Inbox | the page where you answer | `/inbox` |
 | Setup | the page with the stages, the agents and the settings | `/config` |
