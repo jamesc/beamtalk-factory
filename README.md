@@ -27,3 +27,7 @@ A task that waits for its merge request: when the service looked last, when it l
 
 The row *Plan* in Details, each on a computer and a phone, with made-up tasks: `1-waits` (a plan that waits), `2-saved` (approved and saved at the work item),
 `3-skipped` (left out, with the reason) and `4-no-work-item`. `5-plan-waits` and `6-plan-saved` are the page that the link goes to; the second one lists an earlier plan.
+
+## 6-setup-sandbox
+
+Setup while the definition can't be loaded: the agents of the permissions file, with whom the sandbox is for.
