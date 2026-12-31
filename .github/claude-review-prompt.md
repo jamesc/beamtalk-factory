@@ -169,6 +169,12 @@ Be concise, surface problems, skip praise. For design concerns, explain the inva
 stake, not just the line. For correctness bugs, state the concrete failure scenario
 (the inputs or sequence of events) that triggers them.
 
+Do the whole review yourself, in this one turn. Don't hand parts of it to sub-agents or to
+anything that runs in the background: your turn can end before they answer, and then there is
+no verdict and the review counts as failed. If the change is too large to read in full, read
+the riskiest files first and name in the summary what you didn't read. Never end your turn
+before the three files below exist.
+
 At the very end of your response, use the Write tool to create THREE files in the repo
 root:
 1. .claude-findings.json — a JSON array of the findings that fall inside the INCREMENTAL
