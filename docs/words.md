@@ -34,7 +34,7 @@ them, so that you find one from the other.
 | saves the plan | what Willow does with an approved plan at the work item or issue: in GitLab's own field for an agent's plan, or as a comment | `plan` below `issues` |
 | status of an issue on GitHub | GitHub's own status, or else only *open* and *closed* | |
 | status of a work item | GitLab's own status, or the label that stands for it, or else only *open* and *closed* | `status` below `labels` |
-| *has the status Planning now*, *is not set*, *leaves it alone for the rest of this task* | what came of the status that a stage gives the issue. Say *someone has changed*, as Willow doesn't know who | `status` of a stage, `StatusSet` |
+| *has the status Planning now*, *is not set*, *leaves it alone for the rest of this task*, *has the status Backlog again, as before this task* | what came of the status that a stage gives the issue. Say *someone has changed*, as Willow doesn't know who | `status` of a stage, `StatusSet` |
 | merge request | what GitLab calls a pull request, written `group/project!35` | `items`, `pull` |
 | *who may not write to the project* | somebody without the role Developer or a higher one there. Their comments are left out, and their other texts are marked | `about` |
 | priority | how urgent an issue is, by the tracker's own names: *Urgent*, *High*, *Medium*, *Low*, or *none* | `priority` |
