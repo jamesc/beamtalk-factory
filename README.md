@@ -1847,7 +1847,10 @@ that, and then the task waits again.
 - **If you commit to the branch yourself**, the agent merges that. Nothing is ever overwritten. If you rewrite the
   branch so that the task's commit is gone, the task stops and needs you.
 - **How soon it notices.** It asks after a minute, and less often the longer nothing changes, at most 15 minutes
-  apart, or 3 while checks are known to run. `status` and the page say when it looks again. No webhook is needed.
+  apart, or 3 while checks are known to run. If earlier pipelines of the branch or the pull request have passed, it goes by how long they
+  took: every 5 minutes until this one should be done, 10 seconds after that, then every 25 seconds for 5 minutes. On GitHub that needs read access to
+  `Actions`. `status` and the page say when it looked last and when it looks again. *Look now* on the page has it look at once, and so
+  does opening the page if the last look is more than 30 seconds ago. No webhook is needed.
 
 In your permissions file the entry of the repository can say more:
 
@@ -2480,7 +2483,7 @@ namespace gets nothing from the groups that you are in. If you have such a group
 - **A draft** is one by its title here: with [`draft: true`](docs/definition.md#a-draft-at-first) the service puts `Draft:` in front, and takes it away to mark the merge request as ready.
 - **What else GitLab wants** before a merge, such as an approval, a security policy or an external status check, is waited for
   once all the rest is well. `status` names it, and says if a person has to do it. It never goes to the coder.
-- **Limits of gitlab.com.** A look takes about 6 requests and 3 more for each person who has commented, at most once a minute. The free
+- **Limits of gitlab.com.** A look takes about 6 requests and 3 more for each person who has commented, usually at most once a minute, and every 25 seconds for a few minutes when the pipeline should be done. The free
   plan allows 100 a minute and 5,000 an hour for all that the account of the token does. Beyond that the service waits as long as GitLab says.
 - **Threads** count if they can be resolved. For `resolve` the token needs no other right. A reviewer who has requested
   changes has to approve or review again.
@@ -3119,7 +3122,7 @@ A task with a [token limit](#a-token-limit-for-a-task) has `budget`, else that i
 `incomplete`, all of it as `text`, whether the task has stopped for it (`held`), and what the tokens went to, as lines, in `byStage` and `byRound`.
 In the inbox, `notes` has a line for each task that is near its token limit and still continues, and one for the token limit for all tasks if that is near. Used up, that is an item.
 
-A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, and `pullNext`, when the service looks at it again. If only you can do what is left there, `pullTurn` has `what` that is and `places`, a list with the address of each open review comment. Else they are null.
+A task that waits for its pull request has `pullSince`, the time in milliseconds when that began, `pullLooked`, when the service looked at it last, and `pullNext`, when it does again. If only you can do what is left there, `pullTurn` has `what` that is and `places`, a list with the address of each open review comment. Else they are null.
 
 Each open task has `activity`: what goes on right now, or null. It is what [`willow watch`](#the-command-willow) shows, with the
 same limits. The [log](#the-log-on-the-page-of-a-task) is only on the page. Its `kind` is `agent`, with `steps` (`tool`, `what`, both as `text`, `startedAt`, and
