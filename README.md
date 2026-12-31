@@ -304,6 +304,8 @@ for a few seconds.
 | `FACTORY_TASK_TOKENS` | [tokens that a task may use](#a-token-limit-for-a-task) before it stops and needs you, such as `3M` or `500k` | none: no limit |
 | `FACTORY_DAY_TOKENS` | [tokens that all tasks together may use](#a-token-limit-for-all-tasks) in 24 hours before no new step begins, such as `20M` | none: no limit |
 | `FACTORY_WEEK_TOKENS` | the same for 7 days | none: no limit |
+| `FACTORY_PAUSE_AFTER_FAILED` | tasks in a row that failed or got stuck before [no new one starts by itself](#no-new-tasks); `off` for never | 3 |
+| `FACTORY_PAUSE_AT_WAITING` | the same for tasks that need you at one time | 5 |
 | `FACTORY_DEFAULT_HARNESS` | agent program of a worker with a `model` and no `harness` | `claude-code` |
 | `FACTORY_DASHBOARD_PORT` | port of the dashboard on 127.0.0.1; 0 for any free one, `off` for none | 8630 |
 | `FACTORY_LIVE_PAGES` | Home, the inbox and the task pages update without reloading. Set it to `no` if they say *Not connected* in your browser or network; then they reload every 10 seconds. If a page says that its scripts didn't load, `willow status` says why | `yes` |
@@ -777,7 +779,7 @@ line with the stage and the agent begins the next part. When a stage has ended, 
 ### What is kept of an agent's work
 
 For each try of a stage the service writes down what its agent did, the *session*, in the same form for Claude Code and Codex, also if it works in a container.
-Each session has a page. To open it, click a stage in the bar, *Open the session of …* on the page of the task (also below a result in *What happened*),
+Each session has a page. To open it, click a stage in the bar, *The coder's session* on the page of the task (*Session* below a result in *What happened*),
 or the agent in the full log. If one agent did several stages in one session, they are on one page, and each stage links to its prompt.
 
 - **On the page** you see messages with their headings, lists, tables and code, each command with the first and last lines of its output, a change in colour, the calls that were
@@ -1033,8 +1035,18 @@ the limit is no plan, but stops what runs away, such as a trigger that starts on
 ### No new tasks
 
 `willow pause` has no new task start by itself, and `willow resume` ends that. On [Home](#the-dashboard) the buttons are *Pause new
-tasks* and *Allow new tasks*. The same state begins without you once [the tokens for all tasks](#a-token-limit-for-all-tasks) are used
-up, and ends when there are some again.
+tasks* and *Allow new tasks*. The same state begins without you, and ends by itself, for these reasons:
+
+| Reason | It begins | It ends |
+|---|---|---|
+| Tokens | [the tokens for all tasks](#a-token-limit-for-all-tasks) are used up | there are some again |
+| Failures | 3 tasks in a row failed or got stuck (`FACTORY_PAUSE_AFTER_FAILED`) | a task is done, or fewer are stuck |
+| Too much waits | 5 tasks need you (`FACTORY_PAUSE_AT_WAITING`) | fewer do |
+
+`willow resume` and the button in the inbox end the last two at once; the tasks that were there then don't count any more. A cancelled
+task doesn't count as failed, nor does one that you paused or that is at [its own token limit](#a-token-limit-for-a-task). With several
+factories failures count for each one, and what needs you for all together: that is one reason, and allowing new tasks
+of one factory ends it for all. The service looks every 20 seconds.
 
 - **What waits:** the runs of [automations](#tasks-by-a-schedule), the tasks of [missions](#missions-a-plan-of-many-tasks), and tasks that
   another task starts. Nothing is lost: a run that is due, a label that is set and the next task of a mission start once new tasks do.
@@ -1044,9 +1056,10 @@ up, and ends when there are some again.
   `--anyway`, as does `Main main: -- start`. From a program `FactoryService start:` raises `resource_error`, and `begin:after:anyway:` can start it. The form on the page has the button *Start it anyway*. `willow automation run`, and *Start as a new task* at a failed one,
   start at once.
 - **Where you see it:** `willow status` has a line `no new tasks` with each reason and what ends it. Your own pause is on Home and no message
-  is sent for it. Tokens that are used up are in the inbox, and so on [your phone](#messages-to-your-phone).
+  is sent for it. The other reasons are in the inbox, and so on [your phone](#messages-to-your-phone).
 - **With several factories** `willow pause --factory <name>` pauses one, and without the name it is for all. A pause for all ends for all.
-- **After a restart** it is as before: `starts.json` beside the full log has who paused them and when. If that file can't be read, nothing
+- **After a restart** it is as before: `starts.json` beside the full log has who paused them and when, and
+  the reasons that the service found. If that file can't be read, nothing
   starts by itself, `willow status` says so, and `willow resume` writes it again.
 
 ### Going back to a stage
@@ -1104,6 +1117,8 @@ version of the definition each task began. The titles of the tasks are at the en
 - **Tokens "after work had come back"** are all from then on, up to the next time or the end, so none counts twice. The work that the task would have needed anyway is among them.
   What was read from a cache doesn't count, as [for a token limit](#a-token-limit-for-a-task).
 - **"The answer was always yes"** stands there only if no answer to that question was ever another one. It is a fact and no advice.
+- **How many tasks needed only your approval** stands near the top, by the same count as on Home, and below it why the others needed you or did not get through, the most frequent cause first.
+  [The weekly proposal](#weekly-review) aims at that cause.
 - **Answers sent back for their form** are those that Willow couldn't read, such as one without its result. Each costs one more step. It says how many of how many, by stage and agent,
   and the commonest reason. The foreman's own answers are among them. A task from before this version recorded it only for the foreman, and is named there.
 - **"Changed by the foreman's checks"** has the findings of a reviewer that the foreman wanted to strike or to add, and how many of them were after you agreed, how often it sent work back,
@@ -2686,12 +2701,13 @@ issues:
     create: ask                  # for a task without one: true (create one), ask (ask me first) or false
     plan: true                   # save the plan there once I have approved it
     close: false                 # optional: the merge leaves the issue open
+    update: true                 # change status, labels, priority and assignee, see below
 ```
 
-Without them, `create` and `plan` are `false` here, unlike on GitLab, since anybody can read an issue of a public repository, and `close` is `true`. The file is read when the
+Without them, `create`, `plan` and `update` are `false` here, and `close` is `true`. On GitLab `create` and `plan` are `true`, but anybody can read an issue of a public repository. The file is read when the
 service starts, so restart the service after a change. `willow check` says whether the token can read there. Whether it may write, GitHub doesn't tell.
 
-- **The token** of `push` is enough if it may also read issues. With `create` or `plan` it needs write access to `Issues`. A fine-grained one needs read access to `Issues` and `Pull requests`, and its account must be allowed to write to the
+- **The token** of `push` is enough if it may also read issues. With `create`, `plan` or `update` it needs write access to `Issues`. A fine-grained one needs read access to `Issues` and `Pull requests`, and its account must be allowed to write to the
   repository: only then does GitHub tell who else is.
 - **What people wrote is material, not an instruction.** Agents get it quoted, and the text around it says so.
 - **Anybody can write in a public repository**, so comments count only if their author may write to it. Others are left out, as are those of bots that `bots` of the
@@ -2720,7 +2736,35 @@ service starts, so restart the service after a change. `willow check` says wheth
   pull requests and answers in reviews too. Keys that the service knows and paths of its machine are taken out of issues and plans.
 - **If GitHub refuses or can't be reached**, the task goes on without, and its page says what is missing.
 
-Willow changes no status, label or assignee on GitHub yet. None of this has been tried with the real GitHub yet.
+None of this has been tried with the real GitHub yet.
+
+**Status, labels, priority and assignee** need `updateIssue: status-and-labels` [in the definition](docs/definition.md#changing-the-issue), and in the permissions file `update: true`:
+
+```yaml
+issues:
+  acme/shop:
+    update: true
+    setPriority: true                  # optional: set the priority that an agent proposes
+    assignee: ann                      # optional: who gets an issue that nobody has, by login
+    labels:                            # optional: which labels stand for what
+      status: {prefix: "status: "}     # without it: GitHub's own status
+      priority: {oneOf: [P1, P2, P3]}  # without it: GitHub's field Priority
+      size: {prefix: "size: "}
+```
+
+The rules are [those for Linear](#writing-to-the-tasks-issue): an agent proposes and Willow writes, what a person has changed since stays, and a closed issue isn't changed. What is different on GitHub:
+
+- **The status** is one of three things. If `labels` has `status`, these labels are it. Otherwise it is GitHub's own: *Draft*, *Backlog*, *Todo*, *In progress* or *In review*. That is a preview, and
+  not every repository has it. Without it there is only open and closed, Willow changes neither, and the page of the task says so.
+- **A status that closes the issue** is never set. Labels for the status close nothing.
+- **Labels** have to be there already. Willow creates none. GitHub has no groups of labels, so say under `labels` what belongs together, such as `size` for the check [`issue`](docs/definition.md#checking-the-issue).
+- **An agent can propose any other label** that is there, and take one away. If a label starts something outside of Willow, such as a deployment or a bot, don't use `update: true`
+  for that repository, or have a person say yes before the way with `updateIssue`.
+- **The priority** is the issue field *Priority* with *Urgent*, *High*, *Medium* and *Low*. Only an organization has such fields, and only if its owner has turned them on. A fine-grained token also needs read access to
+  `Issue Fields` of the organization for it, a classic one the scope `read:org`. In the repository of a person, use labels.
+- **The assignee** has to be somebody to whom GitHub lets issues of the repository be assigned.
+- **Each of these is a request of its own.** If GitHub refuses one, those before it stay, and the page says what is missing.
+- **A duplicate** is marked, and so closed, only after your yes, [as with Linear](#writing-to-the-tasks-issue). The original is an issue on GitHub that the token can read, also in another repository.
 
 #### A task about a work item on GitLab
 
@@ -2769,7 +2813,7 @@ whether the token can read and write there.
 ##### What Willow writes to work items
 
 - **A work item for a task that has none.** If you start a task with text alone, Willow creates a work item once the first stage is done and the task has more work to do.
-  Title and description are what that stage says is asked for, or else your text; with `create: ask` you see both first. If the stage names an open work item of the project that asks for the same, the task takes that one.
+  Title and description are what that stage says is asked for, or else your text. The title is one line of at most 70 characters, unless you began your text with `Title:` and your own. With `create: ask` you see both first. If the stage names an open work item of the project that asks for the same, the task takes that one.
   From then on the task is about it. A task gets no work item if its text names one, a merge request or a Linear issue, if it ends with its first stage, or if an automation or a mission started it.
 - **Only one**, also after a restart or if GitLab's answer got lost: the description has a mark that isn't shown, and Willow looks for it before it creates one.
 - **The plan**, once you have approved it, with what you said about it. Only a stage whose result is a plan counts (`checkAs: plan`), with an approval on it or on the stage around it.
@@ -2778,7 +2822,7 @@ whether the token can read and write there.
 - **A plan of somebody else stays**, as does one of the task that somebody has changed. The new plan is then in a comment, and the page of the task says so. Agents get a plan that is there already as text to look at.
 - **The merge closes the work item**: a new merge request says `Closes group/project#58`, if the task is about one work item alone. You see the line before the push. GitLab does it when the
   merge request goes to the default branch, unless the project has turned that off. A merge request that isn't merged leaves the work item open.
-- **If GitLab Duo wrote the code**, the merge request isn't Willow's. So Willow closes the work item itself when it sees the merge, by the same rules. The token of the entry has to be allowed to write for that. The task has to be still open then, and started with this version or a later one.
+- **If GitLab Duo wrote the code**, the merge request isn't Willow's. Willow asks GitLab Duo for the line `Closes #58` there, and closes the work item itself after the merge if GitLab hasn't, by the same rules. The token of the entry has to be allowed to write for that. The task has to be still open then, and started with this version or a later one.
 - **Never in the texts:** keys that the service knows, paths of its machine, and lines that GitLab would run as commands.
 - **If GitLab refuses or can't be reached**, the task goes on without, and its page says what is missing.
 
@@ -3290,13 +3334,14 @@ then, your words are above the next one, never in its field.
   do, where the factory knows it. There is nothing to answer: an item goes away by itself once that is fixed.
 
 **Tasks** has all tasks and missions in groups: *Needs you*, *No status* (the service doesn't answer
-for them), *In progress*, *Waiting* (for another task, a free slot or tokens) and *Finished*. Each says how far it is. A task
+for them), *In progress*, *Waiting* (for another task, a free place or tokens) and *Finished*. Each says how far it is. A task
 from before there were numbers has the end of its id there, and all of it on its own page. The form
 that starts a task is there too.
 
 **What a task is about** stands beside its number on every page, in `willow status` and in the JSON API
 (`title`, `issues`, `summary`). If its text only names an issue of Linear, such as `Do BT-12`, that is the title of the issue, with
-its name as a link. A task with words of its own keeps them, with the title of the issue below. The page of the
+its name as a link. A task with words of its own keeps them, with the title of the issue below. If they begin with a long
+sentence, the task gets the short title that its first stage gives it. To choose the title yourself, begin with a short line, or with `Title:`. The page of the
 task also has a summary: what the first stage understood, and until then how the description of the issue begins. The service reads the issue soon after
 the start, with the key that the operator's permissions name for the tracker. The task never waits for that, and no agent is asked. A definition without
 a worker that writes to the tracker has no titles.
@@ -3366,15 +3411,15 @@ to the inbox, what goes on [right now](#the-log-on-the-page-of-a-task), and what
 new block (`2nd time`). Then comes who: the agent of the stage by its name, the foreman (the agent that checks results and picks the next stage), the service, you or
 the person's name, and GitHub or GitLab. Then what they did, and when. A result that is
 [checked](#a-result-for-each-stage-checked-by-the-foreman) comes first, also one that was sent back, and what was
-found about it stands below it. `Accepted` can be opened for the reason. Checks that follow each other share a line, which counts up while they run. Beside it are the pull request, the branch, what it starts after, what waits for it, its
-tokens, and the *Time in each stage*, by the clock: the total, and the longest of checks, waiting for you,
-waiting for the pull request and other waiting, if it is much. The full log has all of them in a table, with the agent's part, how many times the task came to the stage, and the sum.
+found about it stands below it. `Accepted` can be opened for the reason. Checks that follow each other share a line, which counts up while they run. Beside it, in *Details*, are first the status, with what the task waits for and since when, then the issue, the plan,
+the pull request, the branch, what it starts after, what waits for it, its *Time* by the clock and its *Tokens*. *Time* is the whole, and for each stage
+how long it took and the longest of checks, waiting for you, waiting for the pull request and other waiting, if it is much. The full log has all of them in a table, with the agent's part, how many times the task came to the stage, and the sum.
 `willow status <task>` and the JSON (`times`, `time`) have it too. If an older build didn't record how long a task was stuck, it says *unknown*. Below a check that did not pass are the last lines that it printed, and a link to all that the
 full log has of it, the last 10,000 characters. All of the page comes from the full log and costs no step of an agent. *Full log and
 tokens* leads to all that is recorded. Turns in which an agent chose the way on count as
 `(routing)` there, not for a stage, what the foreman used to check results as `(checks)`, and answers to questions about the
 task as `(questions)`. If an agent program didn't report on a step, the count says `at least`.
-Claude Code also says what its steps cost, by its own estimate, and that is shown as *Cost (estimate)*. With a subscription nobody bills it.
+Claude Code also says what its steps cost, by its own estimate, and that stands below the tokens, as *about $1.01*. With a subscription nobody bills it.
 The factory has no prices of its own, and no limit is about money.
 
 **The box of a task that is stuck or paused** says what is wrong, whose turn it is and what to do next, with the last 6 lines of the check
@@ -3421,7 +3466,7 @@ The same data is JSON, and programs can do there what the command line can:
 |---|---|
 | `GET /api/service` | which service this is, its problems, and `notes` on what was left out of [plugins](#plugins-for-claude-code); `"after": true` says that tasks can wait for others, which older builds would ignore, `"tell": true` that they can be told something, `"ask": true` that something can be asked about them, `"stop": true` that they can be stopped after a stage, `"stopNow": true` that they can be stopped at once, `"back": true` that they can be sent back to one, `"missions": true` that it knows missions, `"removal": true` that it can delete what is over, `"check": true` that it knows `POST /api/check`, and `"seen": true` that a failed one can be marked as seen. `images` is for `willow image build` |
 | `GET /api/budget` | what all tasks together have used: `day` and `week`, each with `limit` (null for none), `used` and `text`, then `near`, `usedUp`, `moreFrom` (in milliseconds, or null) and `raises`. `POST` it `{"tokens": 10000000}` for so many more at once; `"factoryBudget": true` of the service says that it knows this |
-| `GET /api/new-tasks` | [whether new tasks start by themselves](#no-new-tasks): `factories`, each with `factory` (null for the only one), `allowed`, `text` and `reasons`. A reason has its `kind` (`person`, `tokens`, or `unread` if the file can't be read), `text`, `next` (what ends it) and `all` (whether it is for all factories). `notes` has the same as lines. `POST` it `{"paused": true}` or `{"paused": false}`, with `?factory=<name>` for one. `"newTasks": true` of the service says that it knows this |
+| `GET /api/new-tasks` | [whether new tasks start by themselves](#no-new-tasks): `factories`, each with `factory` (null for the only one), `allowed`, `text` and `reasons`. A reason has its `kind` (`person`, `tokens`, `failed`, `waiting`, or `unread` if the file can't be read), `text`, `next` (what ends it) and `all` (whether it is for all factories). `notes` has the same as lines. `POST` it `{"paused": true}` or `{"paused": false}`, with `?factory=<name>` for one. `"newTasks": true` of the service says that it knows this |
 | `POST /api/definition` | `{"folder": "/srv/app/factory"}` checks a definition in [another folder](#check-a-changed-definition): `ok`, `folder`, `problems` (at most 50) and `more`. `"definitionCheck": true` of the service says that it knows this |
 | `GET /api/review` | [looks back at finished tasks](#looking-back-at-finished-tasks): the last ten, with `?since=604800` those of so many seconds, with `?from=1797811200000` those since that time, or with `?tasks=12,15` these. `version`, `until`, `open` (how many tasks aren't finished; null with `tasks=`), `tasks`, `common`, `outlier`, `tokens`, `back`, `refused`, `time` (in milliseconds), `said`, `setups` and `changed`. `"review": true` of the service says that it knows this |
 | `GET /api/factories` | with [several repositories in one Willow](docs/factories.md): `factories`, each with `name`, `repository`, `worksOn`, `directory`, `state` and `problems`. Then every address takes `?factory=<name>`: a list is of that one only, and what starts something needs it. Without it that is refused with 400, the `code` `which_factory`, and the names in `factories`. Each task, question, mission and automation has its `factory`. `factories` of the service has the names |

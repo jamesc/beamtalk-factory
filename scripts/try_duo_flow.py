@@ -785,7 +785,11 @@ class Trial:
             "What it leaves behind: the session, a merge request and its branch.",
         ])
         begun = time.time()
-        number = self.start(self.goal())
+        item = self.options.work_item
+        number = self.start(self.goal(), **({"issue_id": item} if item else {}))
+        if item:
+            self.report.ok("GitLab took the number of the work item at the start")
+            self.report.say("Look whether the page of the session names the work item, and the work item the session.")
         self.report.ok("the flow can be started over REST" + (" with the narrow key" if self.options.what == "narrow" else ""))
         found = self.watch(number)
         if found is None:
@@ -972,6 +976,13 @@ def positive(text):
     return number
 
 
+def whole(text):
+    number = int(text)
+    if number < 1:
+        raise ValueError
+    return number
+
+
 def arguments(argv):
     parser = argparse.ArgumentParser(
         description="Tries by hand what Willow would need from GitLab Duo's Developer flow. See docs/duo-trial.md.")
@@ -990,6 +1001,8 @@ def arguments(argv):
         one.add_argument(f"--{name}", dest="what", action="store_const", const=name, help=text)
     one.add_argument("--second-session", type=int, metavar="NUMBER",
                      help="a new session for the merge request that the small task has made")
+    parser.add_argument("--work-item", type=whole, metavar="NUMBER",
+                        help="with the small task: start the session for this work item of the project")
     parser.add_argument("--open-default-branch", action="store_true",
                         help="go on although a Developer can push to the default branch or merge into it")
     parser.add_argument("--minutes", type=positive, default=45, help="how long to wait for each round (45)")

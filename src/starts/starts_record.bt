@@ -1,7 +1,8 @@
 // Copyright 2026 factory authors
 // SPDX-License-Identifier: Apache-2.0
 
-/// StartsRecord — what people have said about new tasks: for which factories none may start. The
+/// StartsRecord — for which factories no new task may start: what people have said about it, and
+/// what `StartsWatch` found. The
 /// `Journal` keeps it in `starts.json` beside the files of the tasks, so that it outlives a
 /// restart.
 ///
@@ -12,6 +13,10 @@
 typed Value subclass: StartsRecord
   /// By the name of the factory, `""` for all of them.
   field: pauses :: Dictionary(String, StartPause) = #{}
+  /// When a person allowed new tasks the last time, in milliseconds, by the same names.
+  field: resumed :: Dictionary(String, Integer) = #{}
+  /// What `StartsWatch` found.
+  field: holds :: List(StartHold) = #()
 
   class forAll -> String => ""
 
@@ -32,8 +37,35 @@ typed Value subclass: StartsRecord
 
   class fromJson: json :: Object -> StartsRecord | Nil =>
     json match: [
-      #{"pauses" => pauses :: Dictionary} -> self readPauses: pauses;
+      #{"pauses" => pauses :: Dictionary} -> [
+        record := self readPauses: pauses
+        record isNil ifTrue: [^nil]
+        // An earlier build wrote none of these.
+        record withResumed: (self resumedIn: json) |> withHolds: (self holdsIn: json)
+      ] value;
       _ -> nil
+    ]
+
+  class resumedIn: json :: Object -> Dictionary(String, Integer) =>
+    found :: Dictionary(String, Integer) := #{}
+    json match: [
+      #{"resumed" => given :: Dictionary} -> given keys do: [:name |
+        (given at: name) match: [
+          at :: Integer -> found := found at: name put: at;
+          _ -> nil
+        ]
+      ];
+      _ -> nil
+    ]
+    found
+
+  class holdsIn: json :: Object -> List(StartHold) =>
+    json match: [
+      #{"holds" => given :: List} -> given flatMap: [:each :: Object |
+        hold := StartHold fromJson: each
+        hold isNil ifTrue: [#()] ifFalse: [#(hold)]
+      ];
+      _ -> #()
     ]
 
   class readPauses: given :: Dictionary -> StartsRecord | Nil =>
@@ -45,19 +77,75 @@ typed Value subclass: StartsRecord
     ]
     self new withPauses: pauses
 
+  /// The name in `resumed` for what is for all factories. No factory has a name with a `#`.
+  class shared -> String => "#shared"
+
   /// `factory` is nil for all of them. The first pause counts, so that it says since when.
   pause: factory :: String | Nil as: pause :: StartPause -> StartsRecord =>
     key := factory ifNil: [StartsRecord forAll]
     (self.pauses includesKey: key) ifTrue: [^self]
     self withPauses: (self.pauses at: key put: pause)
 
-  /// Without those that `settings` belong to by name, or without any if `settings` is nil.
-  resume: settings :: FactorySettings | Nil -> StartsRecord =>
-    settings isNil ifTrue: [^self withPauses: #{}]
+  /// Without what stops those that `settings` belong to by name, or without any if `settings` is
+  /// nil. What was known at `ms` doesn't stop them again.
+  resume: settings :: FactorySettings | Nil at: ms :: Integer -> StartsRecord =>
+    settings isNil
+      ifTrue: [^StartsRecord pauses: #{} resumed: #{StartsRecord forAll => ms} holds: #()]
     kept := self.pauses keys select: [:name | (self is: name for: settings) not]
     next :: Dictionary(String, StartPause) := #{}
     kept do: [:name | next := next at: name put: (self.pauses at: name)]
     self withPauses: next
+      |> withResumed: (self.resumed at: (settings factory ifNil: [StartsRecord forAll]) put: ms)
+      |> withHolds: (self.holds reject: [:hold :: StartHold | self isHold: hold for: settings])
+
+  /// Without what is for all factories, as a person knows of that at `ms`. Pauses and the reasons
+  /// of one factory stay.
+  allowingShared: ms :: Integer -> StartsRecord =>
+    self withHolds: (self.holds reject: [:hold :: StartHold | hold isShared])
+      |> withResumed: (self.resumed at: StartsRecord shared put: ms)
+
+  /// Whether `hold` is for the factory of `settings`. A word for one factory ends one for all too,
+  /// since that person knows of the tasks.
+  isHold: hold :: StartHold for: settings :: FactorySettings -> Boolean =>
+    hold isShared ifTrue: [^true]
+    settings factory isNil
+      ifTrue: [hold factory isEmpty]
+      ifFalse: [self is: hold factory for: settings]
+
+  /// When a person allowed new tasks of the factory of `settings`, or of all, the last time; 0 if
+  /// nobody did.
+  resumedFor: settings :: FactorySettings -> Integer =>
+    names := self.resumed keys asList
+      select: [:name | name =:= StartsRecord forAll or: [self is: name for: settings]]
+    names inject: 0 into: [:last :name | last max: (self.resumed at: name)]
+
+  /// When a person allowed new tasks of any factory the last time, or 0.
+  lastResumed -> Integer =>
+    self.resumed values asList inject: 0 into: [:last :at :: Integer | last max: at]
+
+  /// What was found that stops new tasks of the factory of `settings`.
+  holdsFor: settings :: FactorySettings -> List(StartReason) =>
+    own := self.holds select: [:hold :: StartHold | self isHold: hold for: settings]
+    own flatMap: [:hold :: StartHold |
+      reason := hold reasonIn: settings
+      reason isNil ifTrue: [#()] ifFalse: [#(reason)]
+    ]
+
+  /// With what was found at `ms`. If `isWhole`, what isn't among `found` is over. One that goes on
+  /// says since when. A person who allowed new tasks since then knows better.
+  finding: found :: List(StartHold) at: ms :: Integer isWhole: isWhole :: Boolean -> StartsRecord =>
+    (self.resumed values anySatisfy: [:at :: Integer | at >= ms]) ifTrue: [^self]
+    now := found collect: [:hold :: StartHold |
+      before := self.holds detect: [:old :: StartHold | hold isLike: old] ifNone: [nil]
+      before isNil ifTrue: [hold] ifFalse: [hold withAt: before at]
+    ]
+    kept := isWhole
+      ifTrue: [#()]
+      ifFalse: [
+        self.holds
+          reject: [:old :: StartHold | found anySatisfy: [:hold :: StartHold | hold isLike: old]]
+      ]
+    self withHolds: now ++ kept
 
   /// Whether the pause `name` is of the factory of `settings` alone, also if that had the name
   /// before.
@@ -76,4 +164,8 @@ typed Value subclass: StartsRecord
   isForAll -> Boolean => self.pauses includesKey: StartsRecord forAll
 
   asJson -> Dictionary =>
-    #{"pauses" => (self.pauses collect: [:each | each asJson])}
+    #{
+      "pauses" => (self.pauses collect: [:each | each asJson]),
+      "resumed" => self.resumed,
+      "holds" => (self.holds collect: [:each :: StartHold | each asJson])
+    }
