@@ -29,6 +29,7 @@ them, so that you find one from the other.
 | task | one piece of work, from its text to its end | `task`; the page is `/issues` |
 | Linear issue | the entry in Linear that a task is about | `issue` |
 | work item | an issue on GitLab, as GitLab calls it, written `#58`, see *Links*. *Issue* alone is one in Linear or on GitHub | `items`, `issue` |
+| saves the plan | what Willow does with an approved plan at the work item: in GitLab's own field for an agent's plan, or as a comment | `plan` below `issues` |
 | merge request | what GitLab calls a pull request, written `group/project!35` | `items`, `pull` |
 | *who may not write to the project* | somebody without the role Developer or a higher one there. Their comments are left out, and their other texts are marked | `about` |
 | priority | how urgent an issue is, by the tracker's own names: *Urgent*, *High*, *Medium*, *Low*, or *none* | `priority` |
@@ -43,6 +44,7 @@ them, so that you find one from the other.
 | question | what a task asks you | `gate` |
 | entry check | a command that has to pass before the work of a stage starts | `entryChecks` |
 | exit check | a command that has to pass when the work of a stage is done | `exitChecks` |
+| the name of a check, such as *Unit tests* | what the definition calls it; people read it in place of the command, as in *Unit tests failed* | `name` of an entry under `entryChecks` or `exitChecks`, and in `CheckStarted` and `CheckEnded` |
 | failure 2 of 3 | the second failure in a row of a stage's exit checks, or of its entry checks; a check that failed again without a new commit doesn't count. Not *try 2*, which is the second start of a stage | `failure` in `CheckEnded` |
 | the exit check `issue` | whether the task's issue has the labels, the priority and the assignee that the definition asks for; Willow looks itself, with no command | `issue` under `exitChecks` |
 | the exit check `commits` | whether the titles of the task's new commits look as the definition says; Willow looks itself, with no command | `commits` under `exitChecks` |
@@ -131,6 +133,7 @@ check, a result with `returnsFindings`, and `not-pushed`, `declined`, `was-neede
 | Start another one | starts a task though one with the same text is open | `willow start --again` |
 | Dismiss | takes a failed one off the inbox | `willow seen` |
 | Pause after this stage | | `willow stop` |
+| Look now | has the service look at the pull request or its pipeline at once, not at the next time that the page says | |
 | (no button) | ends what runs and pauses at once | `willow stop --now` |
 | Send back to a stage … | | `willow back` |
 | Add an instruction … | | `willow tell` |
@@ -166,7 +169,8 @@ says why: *Older lines are gone*, *Lines are left out here*, and *a line is left
 log is *the log on the page*; *full log* is only what is recorded of the task, and *the session* what is kept of one agent.
 
 While checks run, it says which one and what comes after them: *Entry checks, 2 of 3: `just build` is running, for 1 min. The coder starts
-after them.* An agent's answer to the service is shown as what it means: *Goes on with build*, *Nothing more to do here*, *Asks you first*, *Accepts
+after them.* A check with a name has that there, *Exit checks, 2 of 3: Unit tests is running*, with the command below it. *Passed: Linter* and
+*To come: Build* are the others of the stage. An agent's answer to the service is shown as what it means: *Goes on with build*, *Nothing more to do here*, *Asks you first*, *Accepts
 the result*, *Sends it back*, *Leaves it to you* and *Result: done*, with the reason below it. The JSON is only in the full log.
 
 ## An instruction

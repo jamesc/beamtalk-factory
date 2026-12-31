@@ -315,7 +315,8 @@ CheckStarted      stage, command, directory of the clone
 CheckEnded        stage, command, directory, result (passed, failed or notRun), exit
                   status or why it didn't run, time, commit, whether the clone was clean
                   before, end of the output
-                  Both have "entry" if the check is one before the stage begins
+                  Both have "entry" if the check is one before the stage begins, and
+                  "name" if the definition gives it one
 ImagesChosen        images: the ids of the images that its containers have, by name
 EntryChecksSkipped  stage, why: a worker had changed the code before
 IssuesRead        stage, attempt, issues: name, checksum, and the text if it is new, or why it
