@@ -260,11 +260,10 @@ def check(level):
     column = ("read", "edit").index(level)
     undo = UNDO[level]
     # In /tmp, /var/tmp and the home directory all is closed. So only elsewhere does it show whether each of these is.
-    # /srv is closed as a whole on a Mac.
-    places = ("/opt/homebrew/var", "/usr/local/var") if MAC else ("/srv", "/opt", "/usr/local")
-    free = [each for each in places if os.access(each, os.W_OK)]
+    # On a Mac there is seldom one: those of Homebrew can be written by others, and Willow takes no permissions file there.
+    free = [each for each in ("/srv", "/opt", "/usr/local") if os.access(each, os.W_OK)]
     if not free:
-        print(f"nothing can be written in {', '.join(places)}, so this doesn't show whether each place is closed for itself", flush=True)
+        print("nothing can be written in /srv, /opt or /usr/local, so this doesn't show whether each place is closed for itself", flush=True)
     base = os.path.realpath(tempfile.mkdtemp(prefix="factory-sandbox-", dir=(free or ["/var/tmp"])[0]))
     undo.steps.append(lambda: shutil.rmtree(base, ignore_errors=True))
     mark = os.path.basename(base)
