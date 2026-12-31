@@ -1981,7 +1981,7 @@ that, and then the task waits again.
   until it has written one, but at most 30 minutes after the push. Then the task goes on, and its page says that the review didn't come. A person's review isn't waited for.
   On GitHub it is also under way while a check of that bot's app runs, required or not. For a review by GitHub Actions (`github-actions[bot]`) these are all jobs of Actions.
 - **A thread goes to an agent once.** After that you resolve it, or write something more in it, which sends
-  it back once more. The agent says of each thread what it did, or why it did nothing; that is in the stage's output, and with `resolve: true` in the thread too. A review that asks for
+  it back once more. It also goes along if the review of the task sends the work back and the agent hasn't dealt with it. The agent says of each thread what it did, or why it did nothing; that is in the stage's output, and with `resolve: true` in the thread too. A review that asks for
   changes has to be dismissed or replaced by its author.
 - **If only that is left**, no agent is asked again. The task needs you then: Home, the inbox, the task's page and `status` say
   how many review comments are still open, with a link to each. The service looks again at most 15 minutes after you have

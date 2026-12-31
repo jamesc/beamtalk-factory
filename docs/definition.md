@@ -390,6 +390,8 @@ The agent is told how the pull request stood last: pipeline, reviews, open threa
 
 `checkAs` says what Willow looks at. Then the foreman compares the result with the task, and `foremanAlsoChecks` is one more question
 for it. The exit checks come after that. With a result that has `returnsFindings: true` no command runs, and nobody has to approve the commit on the host: the work goes back at once.
+If the stage waits for the pull request, only a pipeline or a review that is still under way holds that up, and the task's page says so. An open thread doesn't: the agent gets those that it hasn't dealt with together
+with the findings, also one that the foreman had kept from it, with the reason.
 
 | `checkAs` | Willow looks whether |
 |---|---|
@@ -696,7 +698,7 @@ What a review of the pull request asks for is compared too, before any of it goe
 
 - **Failed checks and conflicts** go back without that.
 - **If the foreman gives no usable answer** three times, Willow shows you all the findings and asks.
-- **If nothing is left to fix,** the task goes on waiting for the pull request, and its page names the open threads.
+- **If nothing is left to fix,** the task goes on waiting for the pull request, and its page names the open threads. If the result of the stage then sends the work back, such as after you told the reviewer to, the agent gets these threads too, with what had been decided about them.
 - **After a fix** the review compares the whole change with the issue and the plan again, not only the new commits.
 - **It is on** if one stage with `checkAs: findings` makes the comparison above. `sameIntent: false` at all of them turns both off.
 - **If you say at the question before the merge that something is to be fixed,** that is your decision, and Willow compares nothing.

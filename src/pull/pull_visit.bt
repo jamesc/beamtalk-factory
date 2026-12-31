@@ -16,7 +16,8 @@
 ///
 /// **What an agent had already.** An open thread or a review is handed to an agent once. After
 /// that a person has to resolve it or to add something, or the service does, if the operator allows
-/// it and there is a newer commit.
+/// it and there is a newer commit. If the result of the stage sends the work back anyway, none of
+/// that is waited for, and the agent gets every open thread that it hasn't dealt with.
 ///
 /// **A target branch that has moved on.** If the host reports a conflict, git may still merge the
 /// two, as it sees more than some hosts. So the service tries that first, if the definition has
@@ -88,7 +89,8 @@ typed Value subclass: PullVisit
   field: due :: Integer | Nil = nil
   /// Whether its verdict has what the pipeline says of each job, once all is well.
   field: keepsJobs :: Boolean = false
-  /// Whether approvals and rules of the host count; see `AwaitPull`.
+  /// Whether approvals and rules of the host count; see `AwaitPull`. If not, the work goes back
+  /// however this ends.
   field: heedsHost :: Boolean = true
   /// Whether it waits on while each check that failed fails on the target branch too; and the last
   /// commit for which it did, or "".
@@ -504,6 +506,7 @@ typed Value subclass: PullVisit
     due := named withNames: coming
     isOver := due isLateAfterAsking and: [due toAsk isEmpty]
     (coming isNotEmpty and: [isOver not]) ifTrue: [^here await: coming in: due token: token]
+    self.heedsHost ifFalse: [^nil]
     all := open join: ", "
     word := self.push forge terms pull
     each := open collect: [:name :: String | "{name} {named stateWords: name}"]
@@ -618,12 +621,19 @@ typed Value subclass: PullVisit
 
   /// Whether an up-to-date branch is all that the service has to do.
   isToUpdate: found :: PullLook -> Boolean =>
-    found isBehind and: [(self isFor: "no-conflict") and: [self updates]]
+    // The next commit comes anyway, and this would begin the pipeline anew.
+    (self.heedsHost and: [found isBehind]) and: [(self isFor: "no-conflict") and: [self updates]]
 
   behind: found :: PullLook at: n :: Integer -> PullVerdict =>
     self number: (self behind: found) as: n
 
   green: more :: String -> PullVerdict =>
+    self.heedsHost ifFalse: [
+      ^PullVerdict new: #{
+        #result => #green,
+        #why => "{self.pull url} has nothing more to wait for, and the work goes back"
+      }
+    ]
     PullVerdict new: #{
       #result => #green,
       #why => "{self.pull url} is green{self whatWasSeen}{more}"
@@ -696,7 +706,11 @@ typed Value subclass: PullVisit
         |> withLeftOut: leftOut
         |> withAdvice: advice
     ]
-    threads := heard threads select: [:t :: PullThread | self isNew: (self keyOf: t)]
+    care := self threadCare
+    threads := heard threads select: [:t :: PullThread |
+      (self isNew: (self keyOf: t))
+        or: [self.heedsHost not and: [(care isDone: t) not or: [care isReopened: t]]]
+    ]
       |> take: PullVisit maxThreads
     reviews := heard reviews select: [:r :: PullComment | self isNew: (self keyOfReview: r)]
       |> take: PullVisit maxThreads
@@ -718,6 +732,7 @@ typed Value subclass: PullVisit
           |> withClosing: closing
           |> withPauseMs: pauseMs
       ]
+      self.heedsHost ifFalse: [^self green: "" |> withLeftOut: leftOut |> withAdvice: advice]
       (left isNil and: [unresolved isNotEmpty]) ifTrue: [
         ^self waiting: (self aboutUnresolved: unresolved)
           |> withLeftOut: leftOut
@@ -751,6 +766,8 @@ typed Value subclass: PullVisit
     isMains := self.heedsMain
       and: [onlyFailed and: [self hasMainThe: failed at: found token: token]]
     base := PushOffer plain: found base
+    (isMains and: [self.heedsHost not])
+      ifTrue: [^self green: "" |> withLeftOut: leftOut |> withAdvice: advice]
     isMains ifTrue: [
       ^self waiting: "{self count: failed size of: "failed check"}: {self namesOf: failed}. {base} fails there too, so it waits until {base} is green"
         |> withIsMains: true
@@ -995,17 +1012,20 @@ typed Value subclass: PullVisit
     {name, _} := key
     ((self.handed at: name ifAbsent: [""]) endsWith: " {commit}") not
 
-  /// What still stands in the way of green, although agents had all of it, or nil, and
-  /// `{key, why}` of each thread for which that failed, as in `ThreadCare see:token:`.
-  leftOf: heard :: PullTalk
-      at: commit :: String
-      token: token :: String -> Tuple(PullTurn | Nil, List(Tuple)) =>
-    care := ThreadCare new: #{
+  threadCare -> ThreadCare =>
+    ThreadCare new: #{
       #push => self.push,
       #url => self.pull url,
       #said => self.said,
       #closing => self.closing
     }
+
+  /// What still stands in the way of green, although agents had all of it, or nil, and
+  /// `{key, why}` of each thread for which that failed, as in `ThreadCare see:token:`.
+  leftOf: heard :: PullTalk
+      at: commit :: String
+      token: token :: String -> Tuple(PullTurn | Nil, List(Tuple)) =>
+    care := self threadCare
     isNewer := [:t :: PullThread | self isAnswered: (self keyOf: t) at: commit]
     open :: List(PullThread) := #()
     late :: List(Tuple) := #()

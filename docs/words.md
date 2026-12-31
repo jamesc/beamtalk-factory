@@ -78,6 +78,7 @@ them, so that you find one from the other.
 | put on the merge train, *take off* | what Willow does instead of merging where a project on GitLab has merge trains; GitLab merges from there | `mergeTrain` |
 | time; *checks*, *needed you*, *pull request*, *other waiting* in the full log | how long a task was in each stage by the clock, and how much of that went where; the rest is the agent at work. *Details* has the longest of them in words: *4 min, 2 of them waiting for you* | from the times in the `journal` |
 | pipeline of the main branch, *green* or *not green* | what runs on it after a merge, on GitHub and GitLab | `waitFor: main-pipeline` |
+| the work goes back to stage `build` after this: … | the result of the stage sends the work back, and what follows is still waited for, such as the pipeline | `returnsFindings` |
 | result | how a stage ended | `verdict` |
 | answer sent back for its form; *Asked tester to correct the form of the answer* | Willow couldn't read how the stage ended, or a file that the answer names can't be used, so the agent is asked once more. Not *sent back* alone: that is for work | `form` in `RunTurnCompleted` and `ResultChecked`, `unusable` |
 | *to strike*, *to add*, *you decided against the foreman* | what the foreman's check wanted to change about the findings of a reviewer, and what you said to it | `doubted`, `missed`, `against` |
