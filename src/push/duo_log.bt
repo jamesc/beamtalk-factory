@@ -1,0 +1,128 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// DuoLog — makes of the messages in a session of GitLab Duo what the log of an agent has, masked
+/// and cut in the same way.
+///
+/// All of it is from outside: it is only shown, and no agent gets it. GitLab describes neither the
+/// kinds of messages nor what `toolInfo` has in it, so what isn't known is shown as something that
+/// was said, and nothing here fails for it.
+///
+/// ## Examples
+/// ```beamtalk
+/// log := DuoLog mask: (LocalRunner new: #{#root => ""})
+/// (log entriesOf: #(#{"messageType" => "agent", "content" => "Done."}) after: 0) first text
+/// // => "Done."
+/// ```
+typed Value subclass: DuoLog
+  field: mask :: AgentMask
+
+  class mask: runner :: LocalRunner -> DuoLog =>
+    self new: #{#mask => (AgentMask new: #{#runner => runner})}
+
+  /// In ms, or 0 if it can't be read.
+  class timeIn: text :: String -> Integer =>
+    [(DateTime fromString: text) asTimestamp * 1000] on: Error do: [:_ | 0]
+
+  /// How it ended, if not well. Another word of GitLab's isn't shown, as nobody knows what it
+  /// means.
+  class noteOf: status :: String -> String =>
+    status match: [
+      "failure" -> "failed";
+      "timed_out" -> "took too long";
+      "cancelled" -> "cancelled";
+      _ -> ""
+    ]
+
+  class textOf: value :: JsonValue -> String =>
+    value match: [
+      s :: String -> s;
+      nil -> "";
+      other -> Json generate: other
+    ]
+
+  /// Those of `messages`, the oldest first. `count` is how many messages were read before, so that
+  /// no two steps of a session have the same key.
+  entriesOf: messages :: List(JsonValue) after: count :: Integer -> List(SessionEntry) =>
+    number := count
+    messages flatMap: [:m :: JsonValue |
+      number := number + 1
+      self entriesOf: m key: number
+    ]
+
+  entriesOf: message :: JsonValue key: key :: Integer -> List(SessionEntry) =>
+    text := ForgeJson text: "content" in: message
+    entry := SessionEntry new: #{#at => (DuoLog timeIn: (ForgeJson text: "timestamp" in: message))}
+    tool := self toolIn: message
+    tool isNil ifFalse: [^self step: tool saying: text of: message as: (entry withKey: key)]
+    text trim isEmpty ifTrue: [^#()]
+    (ForgeJson text: "messageType" in: message) lowercase =:= "user" ifTrue: [
+      isCut := text size > SessionEntry textSize
+      lines := self.mask prompt: (text take: SessionEntry textSize) isCut: isCut
+      ^#(
+        entry withKind: #prompt
+          |> withLines: lines
+          |> withIsCut: (isCut or: [text lines size > lines size])
+      )
+    ]
+    said := self.mask text: text after: ""
+    #(entry withText: (LiveText start: said to: SessionEntry textSize))
+
+  /// GitLab gives it as a text with JSON in it. Nil if the message is about no tool.
+  toolIn: message :: JsonValue -> Dictionary | Nil =>
+    (Json parse: (ForgeJson text: "toolInfo" in: message)) match: [
+      Result ok: d :: Dictionary ->
+        (ForgeJson text: "name" in: d) isEmpty ifTrue: [nil] ifFalse: [d];
+      _ -> nil
+    ]
+
+  /// A step with what GitLab Duo gave the tool, and what the tool answered.
+  step: tool :: Dictionary
+      saying: text :: String
+      of: message :: JsonValue
+      as: entry :: SessionEntry -> List(SessionEntry) =>
+    result := entry withKind: #result
+    began := entry withKind: #step
+      |> withTool: (self.mask tool: (ForgeJson text: "name" in: tool))
+      |> withText: (LiveText start: (self.mask what: text) to: SessionEntry lineSize)
+    given := self given: tool
+    asked := given isEmpty ifTrue: [#()] ifFalse: [#(result withLines: given)]
+    answer := self answerIn: tool
+    lines := answer trim isEmpty
+      ifTrue: [#()]
+      ifFalse: [ShownOutput linesOf: answer by: self.mask runner]
+    note := DuoLog noteOf: (ForgeJson text: "status" in: message) lowercase
+    answered := (lines isEmpty and: [note isEmpty])
+      ifTrue: [#()]
+      ifFalse: [
+        #(result withLines: lines |> withNote: note |> withIsCut: (ShownOutput isCut: answer))
+      ]
+    #(began) ++ asked ++ answered
+
+  /// What the tool was given, each by its name.
+  given: tool :: Dictionary -> List(String) =>
+    all := (tool at: "args" ifAbsent: [nil]) match: [
+      args :: Dictionary -> args;
+      _ -> ^#()
+    ]
+    parts := all keys collect: [:name :: Object | "{name}: {DuoLog textOf: (all at: name)}"]
+    text := parts join: "\n"
+    text trim isEmpty ifTrue: [^#()]
+    isCut := text size > SessionEntry textSize
+    lines := self.mask prompt: (text take: SessionEntry textSize) isCut: isCut
+    (isCut or: [text lines size > lines size])
+      ifTrue: [lines add: "… (the rest was not kept)"]
+      ifFalse: [lines]
+
+  /// The answer is a text, or a message with one in it.
+  answerIn: tool :: Dictionary -> String =>
+    (tool at: "tool_response" ifAbsent: [nil]) match: [
+      nil -> "";
+      d :: Dictionary -> DuoLog textOf: (d at: "content" ifAbsent: [d]);
+      other -> DuoLog textOf: other
+    ]
+
+  /// The mask has the secrets.
+  printString -> String => "a DuoLog"
+
+  displayString -> String => self printString

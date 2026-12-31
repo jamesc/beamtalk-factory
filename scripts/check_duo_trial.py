@@ -47,6 +47,7 @@ class StandIn:
         self.is_narrow = False
         self.seen = []
         self.goal = None
+        self.notes = []
         self.sent = 0
         self.commits = [self.commit("c1")]
         self.lock = threading.Lock()
@@ -95,6 +96,18 @@ class StandIn:
                 added = self.commit("c2")
                 self.commits = [added] if self.rewrites else [added, *self.commits]
             return self.resume
+        if path == "/api/graphql" and "messages(" in body["query"]:
+            if self.strict:
+                return 200, {"errors": [{"message": "Field 'messages' doesn't exist"}]}
+            # Two parts, the newest first.
+            is_first = body["variables"]["before"] is None
+            info = json.dumps({"name": "run_secret", "args": {"command": TOKEN}, "tool_response": "secret answer"})
+            new = [{"messageType": "tool", "status": "success", "content": "secret step", "toolInfo": info,
+                    "timestamp": "2026-12-31T08:00:00+00:00"},
+                   {"messageType": "secret kind", "status": None, "content": "secret", "toolInfo": "null", "timestamp": None}]
+            old = [{"messageType": "user", "status": None, "content": self.goal, "toolInfo": "null", "timestamp": None}]
+            page = {"pageInfo": {"hasPreviousPage": is_first, "startCursor": "Mg"}, "nodes": new if is_first else old}
+            return 200, {"data": {"duoWorkflowWorkflows": {"nodes": [{"latestCheckpoint": {"messages": page}}]}}}
         if path == "/api/graphql":
             if self.strict and "failureCategory" in body["query"]:
                 return 200, {"errors": [{"message": "Field 'failureCategory' doesn't exist"}]}
@@ -129,6 +142,8 @@ class StandIn:
         if path == f"{base}/merge_requests/35/diffs":
             named = re.search(r"willow-trial-\w+\.md", self.goal or "")
             return 200, [{"new_path": named[0] if named else "secret.md"}]
+        if path == f"{base}/merge_requests/35/notes":
+            return 200, self.notes
         return 404, {"message": "404 Not found"}
 
     def __enter__(self):
@@ -187,7 +202,7 @@ class GuardTest(unittest.TestCase):
         asked = {"query": trial.SESSIONS % "", "variables": {}}
         client = trial.GitLab("https://gitlab.example", TOKEN)
         for good in (("GET", "/api/v4/user", None), ("POST", flows, {}), ("POST", flows + "/7/resume", {}),
-                     ("POST", "/api/graphql", asked)):
+                     ("POST", "/api/graphql", asked), ("POST", "/api/graphql", {"query": trial.MESSAGES})):
             self.assertTrue(client.may_send(*good), good)
         branches, merge = "/api/v4/projects/5/repository/branches", "/api/v4/projects/5/merge_requests/0/merge"
         bad = [("PUT", "/api/v4/projects/5/merge_requests/3/merge", {}), ("DELETE", "/api/v4/projects/5", None),
@@ -235,6 +250,11 @@ class TrialTest(unittest.TestCase):
             "the token belongs to a person",
             "can do all that its owner can",
             "the flow can be started over REST",
+            "messages of the session: 3, read in 2 parts",
+            "their kinds: (something else) 1, tool 1, user 1",
+            "how the steps ended: success 1",
+            "messages about a tool: 1, with its name 1, with what it was given 1, with its answer 1",
+            "messages with a time that can be read: 1",
             "it is in the name of the token's owner: yes",
             ": idle",
             "its author is another account, with duo in its name, its committer is the merge request's author",
@@ -242,6 +262,7 @@ class TrialTest(unittest.TestCase):
             "its author can approve it: no",
             "the idle session took a message over REST",
             "new commits on the same merge request: 1.",
+            "GitLab Duo was asked for a review by: nobody so far",
         ):
             self.assertIn(text, pasted)
         self.assertIn(f"{gitlab.url}/{PATH}/-/merge_requests/35", out.split("===== to here")[1])
@@ -249,6 +270,37 @@ class TrialTest(unittest.TestCase):
         self.assertEqual(start[3]["workflow_definition"], "developer/v1")
         self.assertIs(start[3]["allow_agent_to_request_user"], False)
         self.assertNotIn(6, start[3]["agent_privileges"])
+
+    def test_more_messages_than_are_read(self):
+        import try_duo_flow as trial
+        client = trial.GitLab("https://gitlab.example", TOKEN)
+        page = {"pageInfo": {"hasPreviousPage": True, "startCursor": "x"}, "nodes": [{}]}
+        data = {"data": {"duoWorkflowWorkflows": {"nodes": [{"latestCheckpoint": {"messages": page}}]}}}
+        client.send = lambda *_: trial.Answer(200, json.dumps(data).encode())
+        found, parts, are_more = client.messages(7)
+        self.assertEqual((len(found), parts, are_more), (trial.MOST_PARTS, trial.MOST_PARTS, True))
+
+    def test_who_asked_for_a_review(self):
+        def note(name, number, text, system):
+            return {"system": system, "body": text, "author": {"id": number, "username": name}}
+
+        with StandIn() as gitlab:
+            gitlab.notes = [
+                note("duo-developer-secret-group", 42, "requested review from @GitLabDuo", True),
+                note("petra", 5, "requested review from @petra", True),
+                note("petra", 5, "secret: requested review from @GitLabDuo", False),
+                note("GitLabDuo", 43, "secret finding", False),
+                note("duo-developer-secret-group", 42, "secret answer", False)]
+            _, _, pasted = self.run_script(gitlab)
+            self.assertIn("asked for a review by: the flow's account\n", pasted)
+            self.assertIn("without those of the flow: 1 so far", pasted)
+            gitlab.notes = [note("petra", 5, "requested review from @GitLabDuo", True)]
+            _, _, pasted = self.run_script(gitlab)
+            self.assertIn("asked for a review by: the token's owner\n", pasted)
+            gitlab.allowed = {"GET /projects/5/merge_requests/35/notes": (200, 5)}
+            code, _, pasted = self.run_script(gitlab)
+            self.assertIn("whether GitLab Duo reviews the merge request can't be read", pasted)
+        self.assertEqual(code, 0)
 
     def test_nothing_starts_without_a_yes(self):
         for option in ([], ["--long"], ["--nothing"], ["--impossible"], ["--question"], ["--cancel"],
@@ -471,6 +523,7 @@ class TrialTest(unittest.TestCase):
             code, out, pasted = self.run_script(gitlab)
         self.assertEqual(code, 0, out)
         self.assertNotIn("problem:", pasted)
+        self.assertIn("so Willow would have no copy", pasted)
 
     def test_which_merge_request(self):
         with StandIn() as gitlab:
