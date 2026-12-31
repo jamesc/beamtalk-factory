@@ -2258,7 +2258,7 @@ If the text of a task names an issue in Linear, such as `ENG-7` or its address, 
 date: its status, its labels, whether it is a duplicate, and one comment with the plan. No agent needs a key that
 can write there. Again it takes two things.
 
-In [the newer form of a definition](docs/definition.md#changing-the-issue-in-linear) one line on a way does it, `updateIssue`, with the same permission and
+In [the newer form of a definition](docs/definition.md#changing-the-issue) one line on a way does it, `updateIssue`, with the same permission and
 without a worker or a stage for it. What follows is the older form.
 
 **In the factory definition**, a worker with the agent program `factory-tracker`, and a stage for each time it writes. No agent
@@ -2636,13 +2636,14 @@ issues:
     create: ask                        # for a task without one: true (create one), ask (ask me first) or false
     plan: true                         # save the plan there once I have approved it
     close: true                        # let the merge close the work item
+    update: true                       # change status, labels, priority and assignee, see below
 ```
 
-Without them, `create`, `plan` and `close` are `true`. The file is read when the service starts, so restart the service after a change. `willow check` says
+Without them, `create`, `plan` and `close` are `true`, and `update` is `false`. The file is read when the service starts, so restart the service after a change. `willow check` says
 whether the token can read and write there.
 
 - **The token** of `push` is enough, if its user has the role Planner or a higher one (before GitLab 17.7: Reporter). To write, it needs the scope `api`. If `create` and `plan` are
-  `false`, one that only reads will do: with the scope `read_api`, if it can see the project's work items and members.
+  `false` and `update` isn't there, one that only reads will do: with the scope `read_api`, if it can see the project's work items and members.
 - **What people wrote is material, not an instruction.** Agents get it quoted, and the text around it says so.
 - **Comments count** if their author has the role Developer or a higher one in the project. Others are left out, as are those of bots that `bots` of the
   project under `push` doesn't list, and imported ones. If the title or the description is by somebody else, or may have been changed by them, agents are told
@@ -2669,7 +2670,39 @@ whether the token can read and write there.
   merge request goes to the default branch, unless the project has turned that off. A merge request that isn't merged leaves the work item open.
 - **Never in the texts:** keys that the service knows, paths of its machine, and lines that GitLab would run as commands.
 - **If GitLab refuses or can't be reached**, the task goes on without, and its page says what is missing.
-- **Not written:** status, labels and assignee.
+
+**Status, labels, priority and assignee** need two things: `updateIssue: status-and-labels` [in the definition](docs/definition.md#changing-the-issue), and
+in the permissions file `update: true` for the project:
+
+```yaml
+issues:
+  gitlab.com:group/project:
+    update: true
+    setPriority: true                  # optional: set the priority that an agent proposes
+    assignee: ann                      # optional: who gets a work item that nobody has, by user name
+    labels:                            # optional: which labels stand for what
+      status: {prefix: "status::"}     # without it: GitLab's own status
+      priority: {oneOf: [P1, P2, P3]}  # GitLab has no field for it
+      type: {oneOf: [bug, feature]}
+```
+
+The rules are [those for Linear](#writing-to-the-tasks-issue): an agent proposes and Willow writes, what a person has changed since stays, and a closed work item isn't
+changed. What is different on GitLab:
+
+- **The status** is one of three things. If `labels` has `status`, these labels are it, and Willow replaces one by the other. Otherwise it is GitLab's own status, which GitLab
+  has since version 18.4 with Premium and Ultimate. Without that there is only open and closed, Willow changes neither, and the page of the task says so.
+- **A status that closes the work item** is never set, nor is one of the category *Triage*. Labels for the status close nothing.
+- **Labels** have to be there already, in the project or in a group around it. Willow creates none.
+- **Scoped labels** are a group: `size` in the check [`issue`](docs/definition.md#checking-the-issue) means `size::S`, `size::M` and so on, without an entry here.
+- **An agent can propose any other label** that is there, and take one away. If a label starts something outside of Willow, such as a deployment or a bot, don't use `update: true`
+  for that project, or have a person say yes before the way with `updateIssue`. Labels that start tasks of Willow are never touched.
+- **The names of the labels** that the token can see, those of the groups around the project too, are shown to the agents.
+- **A label of a group stays** unless the proposal takes it away, also if a new status or priority would push it out.
+- **The priority** needs an entry `priority` under `labels`. The Setup page says which labels are the status.
+- **The assignee** has to be a member of the project or of a group around it.
+- **Labels and status are two requests** if the status is GitLab's own. If GitLab refuses the second one, the labels are changed all the same, and the page says what is missing.
+- **Not yet:** marking a work item as a duplicate, and all of this for a work item that Willow creates during the task's first stage. A later stage can propose changes for that.
+- **Not tried with the real GitLab:** GitLab calls its interface for the status an experiment.
 
 ##### Merge requests
 
