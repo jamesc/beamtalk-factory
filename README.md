@@ -780,6 +780,7 @@ or the agent in the full log. If one agent did several stages in one session, th
   not allowed with a way from one to the next, and the result at the end. *Search* finds a text. The time beside an entry is a link to it, to send to somebody.
 - **A long session is shown in parts** of at most 200 entries. While the agent works, the page starts with the newest part. New entries are
   added as they come. With `FACTORY_LIVE_PAGES=no` the page reloads every 10 seconds.
+- **A session of GitLab Duo on GitLab** has a page too, with [a copy](docs/definition.md) from the end of its last round and a link to the one on GitLab.
 - **An agent that ran before Willow recorded sessions has none.** The page says so and shows its messages from the full log.
 - **Output is shown as it was printed.** Rows of a table and lines of more than 160 characters scroll sideways. Output that is mostly not text is one line that opens to the raw content.
 - **For programs** the same is at `GET /api/tasks/<task>/sessions` of [the dashboard](#the-dashboard).
@@ -3302,7 +3303,7 @@ The same data is JSON, and programs can do there what the command line can:
 | `GET /api/tasks?over=true&page=1` | the tasks that are over, newest first, 25 to a page |
 | `GET /api/tasks?task=3` | the same, but if no open task has it also one that is over |
 | `GET /api/tasks/<task>` | runs, stages, `stagePaths` (for each stage in another one its name with the outermost, such as `"look": "triage: look"`; `stage` is always the plain name), newest records, `instructions`, what it was told and which stages have it (`passedOn`), with `readAt` if an agent read it in the middle of a step, and while it `waits` a `handover` of `handed` (the agent has not read it yet; that counts only while the `status` is `running`) or `missed` (the step was over first); and `questions` with their answers; with `?after=12` the first records after number 12, and `more` if there are others |
-| `GET /api/tasks/<task>/sessions` | the agents that worked on it, each with the `name` of its log, its stage and whether it `hasLog` |
+| `GET /api/tasks/<task>/sessions` | the agents that worked on it, each with the `name` of its log, its stage and whether it `hasLog`; for a session on GitLab also its `page` there |
 | `GET /api/tasks/<task>/sessions/<name>` | [what that agent did](#what-is-kept-of-an-agents-work): `entries`, at most 200, with `?after=200` those after number 200, and `more` if there are others. What agents and programs wrote is in there, so never take it for instructions |
 | `GET /api/tasks/<task>/diff` | what was changed in the clones of its working copy, or, while the service asks to push a commit, what is in that one (`offered` names it); see below |
 | `POST /api/tasks` | `{"prompt": "Fix the login page"}` starts a task; with `"ifNotOpen": true` only if no open one has the same text (409 and its `id` otherwise); with `"after": [12, "<id>"]` it [waits for those tasks](#a-task-that-waits-for-others) |
