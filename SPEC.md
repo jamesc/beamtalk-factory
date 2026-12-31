@@ -1498,7 +1498,8 @@ says so and goes on.
 - *How it goes back.* The stage is completed with a text that says that the pull request is not green. If the check has
   `otherwise`, the walk goes to that stage, past the gates and without asking the scope's worker. If not, the
   scope's worker chooses among the stage's edges, with what was found before it. Until the next push every
-  prompt of a stage's work has all of it. `ofs` sees to it that `otherwise` is one of the stage's own edges.
+  prompt of a stage's work has all of it. `ofs` sees to it that `otherwise` is one of the stage's own edges,
+  or a result of one. Then the stage ends with that result (`otherwiseResult`), and in a part the ways of the stage around it say where the work goes on.
 - *When it stops.* Each third time in a row without green holds the task; a retry looks again and allows two more.
   So does the time limit, `timeout` or 24 hours, counted from the event in the journal; a retry gives it anew.
   Merged by a person is as good as green. Closed holds the task.
