@@ -1597,12 +1597,14 @@ It has been tried on Linux, and not yet with Willow on a Mac.
 | | What a command can do |
 |---|---|
 | Files | Read the task's working copy, the places in `reads`, and **everything else on this machine that the service's user can read, but for what is closed.** Closed are your home directory, Willow with its files, the definition, the permissions file, what other tasks have, `/tmp`, some places of the system with keys, and what you list in `closed`. |
-| Writing | With `edit` and `commands`: in the working copy and in a directory for temporary files. With `read`: only in the directory for temporary files. |
+| Writing | With `edit` and `commands`: in the working copy and in a directory for temporary files. With `read`: in a copy of the working copy, and in the directory for temporary files. |
 | Network | Reach the names in `hosts`, and nothing if there are none. Not this machine either, so not Willow's pages. |
 | Variables | See a few common ones such as `PATH` and `LANG`, and those in `variables`. No key of the service, and none that the definition gives the worker. |
 
 - **`edit` and `commands`** are the same for the agent. The `commands` that you list are then for the checks of the service. `all` has no sandbox, so `sandbox: true` with it is an error.
-- **`read`** can run anything that writes nothing. Tests that write into the repository fail.
+- **`read`** can run builds and tests too, in a copy of the task's working copy in `<FACTORY_DATA>/copies`. Each agent gets a new one when it starts. It
+  is deleted when the agent is done, and nothing in it is used. It takes as much space as the working copy, unless the file system shares it, as btrfs, XFS and APFS do.
+  The agents that check a result or answer a question get none.
 - **Always refused:** `git push`, `gh pr merge` and `glab mr merge`, and the tools that fetch pages or search the web. A host that code is pushed to
   can't be in `hosts`: not github.com, gitlab.com or those in `codeForges`. The service pushes, see [Pushing finished work](#pushing-finished-work).
 - **What is in `hosts` can also be sent to.** An agent that reads something hostile can put your code into a request to such a host. List
@@ -1671,7 +1673,8 @@ workers:
 **Let such agents run the checks too:** list `just test`, or whatever the exit checks run. A planner that can't run them can't tell what fails before the
 work begins, and a reviewer has to believe what it is told. What it means: the checks run the code of the repository, with all the rights
 of the service's user. So an agent that only reads can then write files after all, through a test that does. If the repository or its
-contributors aren't trusted, leave the entry out, or run the agents in containers.
+contributors aren't trusted, leave the entry out, or run the agents in containers. With [the sandbox](#commands-in-a-sandbox) such an agent runs them without an
+entry, in a copy.
 
 With Claude Code, the agent and its subagents have no tools that write files, a redirection to
 a file is refused, and so is each command that Claude Code doesn't know to only read. With Codex
