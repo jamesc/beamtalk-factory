@@ -1,0 +1,352 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `GitLabIssues` as an `IssueTracker`, against a server that stands in for GitLab's API. The
+/// answers follow GitLab's schema; no real token was used. What a `TrackerJob` writes is covered
+/// beside it, in `GitLabFieldsTest`.
+NodeTestCase subclass: GitLabIssuesTest
+
+  name => "gitlab.example.com:acme/app#58"
+
+  token => GitLabServer token
+
+  /// Without a rule GitLab's own status is queried via GraphQL.
+  trackerAt: lab => GitLabIssues new: #{#lab => lab, #path => "acme/app"}
+
+  /// With `statusRule` labels stand for the status.
+  trackerAt: lab statusRule: rule :: LabelRule =>
+    GitLabIssues new: #{#lab => lab, #path => "acme/app", #statusRule => rule}
+
+  trackerAt: lab confidential: flag :: Boolean =>
+    GitLabIssues new: #{#lab => lab, #path => "acme/app", #confidential => flag}
+
+  statusRule => LabelRule new: #{#name => "status", #prefix => "status::"}
+
+  itemJson: more =>
+    base := #{
+      "iid" => 58,
+      "state" => "opened",
+      "confidential" => false,
+      "labels" => #("bug", "size::S"),
+      "assignees" => #(#{"username" => "ann"})
+    }
+    base merge: more
+
+  noOwnStatus => #{"data" => #{"namespace" => #{"workItem" => nil}}}
+
+  // --- Metadata ---
+  testTitleAndCapabilities =>
+    {result, _} := GitLabServer
+      with: #{}
+      do: [:lab |
+        t := self trackerAt: lab
+        {t title, t hasStatusLabels, t priorities, t mostLabelled}
+      ]
+    {title, hasStatus, priorities, most} := result
+    self assert: title equals: "GitLab"
+    self assert: hasStatus
+    self assert: priorities equals: #()
+    self assert: most equals: 100
+
+  // --- Reading a work item ---
+  testIssueIsReadWithOwnStatus =>
+    graph := #{
+      "data" => #{
+        "namespace" => #{
+          "workItem" => #{
+            "id" => "gid://gitlab/WorkItem/901",
+            "features" => #{"status" => #{"status" => #{"id" => "s2", "name" => "In progress"}}},
+            "workItemType" => #{
+              "widgetDefinitions" => #(
+                #{
+                  "allowedStatuses" => #(
+                    #{"id" => "s1", "name" => "To do", "category" => "TO_DO"},
+                    #{"id" => "s2", "name" => "In progress", "category" => "IN_PROGRESS"},
+                    #{"id" => "s3", "name" => "Done", "category" => "DONE"}
+                  )
+                }
+              )
+            }
+          }
+        }
+      }
+    }
+    pages := #{
+      "GET /projects/acme%2Fapp/issues/58" => (self itemJson: #{}),
+      "POST /graphql" => graph
+    }
+    {result, _} := GitLabServer
+      with: pages
+      do: [:lab | (self trackerAt: lab) issue: self name mark: "m" token: self token]
+    issue := result unwrap
+    self assert: issue key equals: self name
+    self assert: issue id equals: "58"
+    self assert: (issue url endsWith: "/acme/app/-/issues/58")
+    self assert: issue status name equals: "In progress"
+    self deny: issue isClosed
+    self assert: (issue open collect: [:s | s name]) equals: #("To do", "In progress")
+    self assert: (issue has: "Bug")
+    self assert: (issue has: "size::S")
+    self assert: (issue labels detect: [:l | l name =:= "size::S"]) group equals: "size"
+    self assert: {issue priority, issue assignee} equals: {nil, "ann"}
+    self assert: issue duplicateOf equals: #()
+
+  testIssueIsReadWithOpenFallbackWhenNoOwnStatus =>
+    pages := #{
+      "GET /projects/acme%2Fapp/issues/58" => (self itemJson: #{}),
+      "POST /graphql" => self noOwnStatus
+    }
+    {result, _} := GitLabServer
+      with: pages
+      do: [:lab | (self trackerAt: lab) issue: self name mark: "m" token: self token]
+    issue := result unwrap
+    self assert: issue status name equals: "open"
+    self assert: (issue open collect: [:s | s name]) equals: #("open")
+
+  testIssueIsReadWithStatusLabels =>
+    pages := #{
+      "GET /projects/acme%2Fapp/issues/58" => (self itemJson: #{
+        "labels" => #("bug", "status::todo")
+      }
+      ),
+      "GET /projects/acme%2Fapp/labels" => #(
+        #{"name" => "bug"},
+        #{"name" => "status::todo"},
+        #{"name" => "status::doing"}
+      )
+    }
+    {result, _} := GitLabServer
+      with: pages
+      do: [:lab |
+        (self trackerAt: lab statusRule: self statusRule)
+          issue: self name
+          mark: "m"
+          token: self token
+      ]
+    issue := result unwrap
+    self assert: issue status name equals: "status::todo"
+    self assert: (issue open collect: [:s | s name]) equals: #("status::doing", "status::todo")
+
+  testClosedDuplicateReadsOriginalLink =>
+    pages := #{
+      "GET /projects/acme%2Fapp/issues/58" => (self itemJson: #{
+        "state" => "closed",
+        "_links" => #{
+          "closed_as_duplicate_of" => "https://gitlab.example.com/api/v4/projects/99/issues/12"
+        }
+      }
+      ),
+      "POST /graphql" => self noOwnStatus,
+      "GET /projects/99/issues/12" => #{"references" => #{"full" => "acme/app#12"}}
+    }
+    {result, _} := GitLabServer
+      with: pages
+      do: [:lab | (self trackerAt: lab) issue: self name mark: "m" token: self token]
+    issue := result unwrap
+    self assert: issue isClosed
+    self assert: issue duplicateOf equals: #("gitlab.example.com:acme/app#12")
+
+  testConfidentialIssueIsRefusedUnlessAllowed =>
+    pages := #{
+      "GET /projects/acme%2Fapp/issues/58" => (self itemJson: #{"confidential" => true}),
+      "POST /graphql" => self noOwnStatus
+    }
+    {refused, _} := GitLabServer
+      with: pages
+      do: [:lab | (self trackerAt: lab) issue: self name mark: "m" token: self token]
+    self assert: refused isError
+    self assert: refused error kind equals: #argument_error
+    {allowed, _} := GitLabServer
+      with: pages
+      do: [:lab |
+        (self trackerAt: lab confidential: true) issue: self name mark: "m" token: self token
+      ]
+    self assert: allowed isOk
+
+  testMissingIssueIsArgumentError =>
+    {result, _} := GitLabServer
+      with: #{}
+      do: [:lab | (self trackerAt: lab) issue: self name mark: "m" token: self token]
+    self assert: result isError
+    self assert: result error kind equals: #argument_error
+    self assert: (result error hint includesSubstring: "acme/app#58")
+
+  testInvalidKeyIsArgumentError =>
+    {result, _} := GitLabServer
+      with: #{}
+      do: [:lab | (self trackerAt: lab) issue: "not-a-key" mark: "m" token: self token]
+    self assert: result isError
+    self assert: result error kind equals: #argument_error
+
+  // --- Statuses and labels ---
+  testStatusesOfProjectWithStatusRule =>
+    pages := #{
+      "GET /projects/acme%2Fapp/labels" => #(
+        #{"name" => "bug"},
+        #{"name" => "status::todo"},
+        #{"name" => "status::doing"}
+      )
+    }
+    {result, _} := GitLabServer
+      with: pages
+      do: [:lab |
+        (self trackerAt: lab statusRule: self statusRule) statusesOf: "acme/app" token: self token
+      ]
+    self assert: (result unwrap collect: [:s | s name]) equals: #("status::doing", "status::todo")
+
+  testStatusesOfProjectWithoutRuleReadsGraphQL =>
+    graph := #{
+      "data" => #{
+        "namespace" => #{
+          "workItemTypes" => #{
+            "nodes" => #(
+              #{
+                "widgetDefinitions" => #(
+                  #{
+                    "allowedStatuses" => #(
+                      #{"id" => "s1", "name" => "To do", "category" => "TO_DO"},
+                      #{"id" => "s2", "name" => "Done", "category" => "DONE"}
+                    )
+                  }
+                )
+              }
+            )
+          }
+        }
+      }
+    }
+    {result, _} := GitLabServer
+      with: #{"POST /graphql" => graph}
+      do: [:lab | (self trackerAt: lab) statusesOf: "acme/app" token: self token]
+    self assert: (result unwrap collect: [:s | s name]) equals: #("To do")
+
+  testLabelsAndGroupsAndRules =>
+    pages := #{
+      "GET /projects/acme%2Fapp/labels" => #(
+        #{"name" => "Bug"},
+        #{"name" => "size::S"},
+        #{"name" => "size::M", "archived" => true}
+      )
+    }
+    dummy := TrackedIssue new: #{
+      #key => self name,
+      #id => "58",
+      #url => "u",
+      #status => (TrackedStatus id: "open" name: "open")
+    }
+    sizeRule := LabelRule new: #{#name => "size", #prefix => "size::"}
+    {result, _} := GitLabServer
+      with: pages
+      do: [:lab |
+        t := self trackerAt: lab
+        named := (t labels: #("bug", "missing") for: dummy token: self token) unwrap
+        groups := (t labelsOfGroups: #("size") for: dummy token: self token) unwrap
+        byRule := (t labelsBy: #(sizeRule) in: "acme/app" token: self token) unwrap
+        {named, groups, byRule}
+      ]
+    {named, groups, byRule} := result
+    self assert: (named collect: [:l | l name]) equals: #("Bug")
+    self assert: (groups collect: [:l | l name]) equals: #("size::S")
+    self assert: (byRule collect: [:l | l name]) equals: #("size::S")
+
+  // --- Assignee lookup ---
+  testPersonFindsActiveMemberIgnoringAtSign =>
+    pages := #{
+      "GET /projects/acme%2Fapp/members/all" => #(
+        #{"id" => 11, "username" => "old", "state" => "blocked"},
+        #{"id" => 42, "username" => "Ann", "state" => "active"}
+      )
+    }
+    {result, _} := GitLabServer
+      with: pages
+      do: [:lab | (self trackerAt: lab) person: "@ann" token: self token]
+    person := result unwrap
+    self assert: {person id, person name} equals: {"42", "Ann"}
+
+  testUnknownPersonIsArgumentError =>
+    pages := #{"GET /projects/acme%2Fapp/members/all" => #()}
+    {result, _} := GitLabServer
+      with: pages
+      do: [:lab | (self trackerAt: lab) person: "ghost" token: self token]
+    self assert: result isError
+    self assert: result error kind equals: #argument_error
+    self assert: (result error hint includesSubstring: "ghost")
+
+  // --- Who moved status and label ids ---
+  testWhoMovedReadsLastStatusLabelEvent =>
+    statusLabel := TrackedLabel id: "status::doing" name: "status::doing"
+    issue := TrackedIssue new: #{
+      #key => self name,
+      #id => "58",
+      #url => "u",
+      #status => (TrackedStatus labelled: #(statusLabel))
+    }
+    pages := #{
+      "GET /projects/acme%2Fapp/issues/58/resource_label_events" => #(
+        #{
+          "action" => "add",
+          "created_at" => "2026-12-01T10:00:00.000Z",
+          "label" => #{"name" => "status::doing"},
+          "user" => #{"username" => "first"}
+        },
+        #{
+          "action" => "add",
+          "created_at" => "2026-12-02T10:00:00.000Z",
+          "label" => #{"name" => "status::doing"},
+          "user" => #{"username" => "second"}
+        }
+      )
+    }
+    {result, _} := GitLabServer
+      with: pages
+      do: [:lab | (self trackerAt: lab) whoMoved: issue token: self token]
+    self assert: result unwrap equals: "second"
+
+  testWhoMovedReturnsNilWithoutStatusLabels =>
+    issue := TrackedIssue new: #{
+      #key => self name,
+      #id => "58",
+      #url => "u",
+      #status => (TrackedStatus id: "To do" name: "To do")
+    }
+    {result, _} := GitLabServer
+      with: #{}
+      do: [:lab | (self trackerAt: lab) whoMoved: issue token: self token]
+    self assert: result unwrap equals: nil
+
+  testIdsOfMapsLabelNamesToSortedIds =>
+    pages := #{
+      "GET /projects/acme%2Fapp/labels" => #(
+        #{"id" => 9, "name" => "go"},
+        #{"id" => 3, "name" => "Go"},
+        #{"id" => 12, "name" => "other"}
+      )
+    }
+    {result, _} := GitLabServer
+      with: pages
+      do: [:lab | (self trackerAt: lab) idsOf: #("Go", "nope") in: "acme/app" token: self token]
+    self assert: result unwrap equals: #{"go" => "3,9", "nope" => ""}
+
+  // --- Unsupported direct methods on GitLabIssues ---
+  testTextOfAndCommentsRefuseDirectCalls =>
+    dummy := TrackedIssue new: #{
+      #key => self name,
+      #id => "58",
+      #url => "u",
+      #status => (TrackedStatus id: "open" name: "open")
+    }
+    comment := TrackedComment id: "c1" url: "u" text: "old"
+    {result, _} := GitLabServer
+      with: #{}
+      do: [:lab |
+        t := self trackerAt: lab
+        {
+          t textOf: self name without: "m" token: self token,
+          t comment: "hi" on: dummy mark: "m" token: self token,
+          t comment: comment text: "new" token: self token
+        }
+      ]
+    {textRes, newRes, editRes} := result
+    self assert: textRes isError
+    self assert: newRes isError
+    self assert: editRes isError
