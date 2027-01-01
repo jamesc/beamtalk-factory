@@ -1,0 +1,324 @@
+// Copyright 2026 factory authors
+// SPDX-License-Identifier: Apache-2.0
+
+/// `GitHubIssues` as an `IssueTracker`, against a server that stands in for GitHub's API. The
+/// answers follow GitHub's schema; no real token was used. What a `TrackerJob` writes is covered
+/// beside it, in `GitHubFieldsTest`.
+GitHubServerCase subclass: GitHubIssuesTest
+
+  table => #factoryGitHubIssuesSeen
+
+  name => "github.com:acme/shop#12"
+
+  /// Without a rule GitHub's own status is used, and the priority is its own field.
+  trackerAt: hub =>
+    p := TrackerPermission token: self class token team: "acme/shop"
+    GitHubIssues hub: hub path: "acme/shop" by: p
+
+  /// With `rules` for labels that stand for status or priority.
+  trackerAt: hub byLabels: rules =>
+    p := TrackerPermission new: #{
+      #token => self class token,
+      #team => "acme/shop",
+      #labels => rules
+    }
+    GitHubIssues hub: hub path: "acme/shop" by: p
+
+  statusRule => LabelRule new: #{#name => "status", #prefix => "status:"}
+
+  issueJson: more =>
+    base := #{
+      "number" => 12,
+      "state" => "open",
+      "title" => "A bug",
+      "labels" => #(#{"id" => 1, "name" => "bug"}, #{"id" => 2, "name" => "size: S"}),
+      "assignees" => #(#{"login" => "Ann"})
+    }
+    base merge: more
+
+  // --- Metadata ---
+  testTitleAndCapabilities =>
+    {result, _} := self
+      with: #{}
+      ask: [:hub |
+        t := self trackerAt: hub
+        {t title, t hasStatusLabels, t priorities, t mostLabelled}
+      ]
+    {title, hasStatus, priorities, most} := result
+    self assert: title equals: "GitHub"
+    self assert: hasStatus
+    self assert: priorities equals: #("Urgent", "High", "Medium", "Low")
+    self assert: most equals: 100
+
+  testPrioritiesAreEmptyWhenPriorityUsesLabels =>
+    rules := #{"priority" => (LabelRule new: #{#name => "priority", #prefix => "P"})}
+    {result, _} := self with: #{} ask: [:hub | (self trackerAt: hub byLabels: rules) priorities]
+    self assert: result equals: #()
+
+  // --- Reading an issue ---
+  testIssueIsReadWithOwnStatusAndPriority =>
+    pages := #{
+      "GET /repos/acme/shop/issues/12" => (self issueJson: #{"status" => #{"name" => "Todo"}}),
+      "GET /repos/acme/shop/issues/12/issue-field-values" => #(
+        #{"issue_field_name" => "Priority", "single_select_option" => #{"name" => "High"}}
+      )
+    }
+    {result, _} := self
+      with: pages
+      ask: [:hub | (self trackerAt: hub) issue: self name mark: "m" token: self class token]
+    issue := result unwrap
+    self assert: issue key equals: self name
+    self assert: issue id equals: "12"
+    self assert: issue url equals: "https://github.com/acme/shop/issues/12"
+    self assert: issue status name equals: "Todo"
+    self deny: issue isClosed
+    self assert: (issue open collect: [:s | s name]) equals: GitHubStatus open
+    self assert: (issue has: "Bug")
+    self assert: (issue has: "size: S")
+    self assert: {issue priority, issue assignee} equals: {"High", "Ann"}
+    self assert: issue duplicateOf equals: #()
+
+  testIssueIsReadWithOpenFallbackWhenNoOwnStatus =>
+    pages := #{
+      "GET /repos/acme/shop/issues/12" => (self issueJson: #{}),
+      "GET /repos/acme/shop/issues/12/issue-field-values" => {404, #(), #{"message" => "Not Found"}}
+    }
+    {result, _} := self
+      with: pages
+      ask: [:hub | (self trackerAt: hub) issue: self name mark: "m" token: self class token]
+    issue := result unwrap
+    self assert: issue status name equals: "open"
+    self assert: (issue open collect: [:s | s name]) equals: #("open")
+    self assert: issue priority equals: nil
+
+  testIssueIsReadWithStatusLabels =>
+    pages := #{
+      "GET /repos/acme/shop/issues/12" => (self issueJson: #{
+        "labels" => #(#{"id" => 1, "name" => "bug"}, #{"id" => 3, "name" => "status:todo"})
+      }
+      ),
+      "GET /repos/acme/shop/issues/12/issue-field-values" => {
+        404,
+        #(),
+        #{"message" => "Not Found"}
+      },
+      "GET /repos/acme/shop/labels?per_page=100&page=1" => #(
+        #{"id" => 1, "name" => "bug"},
+        #{"id" => 3, "name" => "status:todo"},
+        #{"id" => 4, "name" => "status:doing"}
+      )
+    }
+    rules := #{"status" => self statusRule}
+    {result, _} := self
+      with: pages
+      ask: [:hub |
+        (self trackerAt: hub byLabels: rules) issue: self name mark: "m" token: self class token
+      ]
+    issue := result unwrap
+    self assert: issue status name equals: "status:todo"
+    self assert: (issue open collect: [:s | s name]) equals: #("status:todo", "status:doing")
+
+  testClosedDuplicateIssueReadsOriginalViaGraphQL =>
+    pages := #{
+      "GET /repos/acme/shop/issues/12" => (self issueJson: #{
+        "state" => "closed",
+        "state_reason" => "duplicate"
+      }
+      ),
+      "GET /repos/acme/shop/issues/12/issue-field-values" => {
+        404,
+        #(),
+        #{"message" => "Not Found"}
+      },
+      "POST /graphql" => #{
+        "data" => #{
+          "repository" => #{
+            "issue" => #{
+              "duplicateOf" => #{"number" => 5, "repository" => #{"nameWithOwner" => "acme/shop"}}
+            }
+          }
+        }
+      }
+    }
+    {result, _} := self
+      with: pages
+      ask: [:hub | (self trackerAt: hub) issue: self name mark: "m" token: self class token]
+    issue := result unwrap
+    self assert: issue isClosed
+    self assert: issue duplicateOf equals: #("github.com:acme/shop#5")
+
+  testPullRequestIsRefusedAsIssue =>
+    pages := #{
+      "GET /repos/acme/shop/issues/12" => (self issueJson: #{"pull_request" => #{"url" => "u"}})
+    }
+    {result, _} := self
+      with: pages
+      ask: [:hub | (self trackerAt: hub) issue: self name mark: "m" token: self class token]
+    self assert: result isError
+    self assert: result error kind equals: #argument_error
+    self assert: (result error hint includesSubstring: "pull request")
+
+  testMissingIssueIsArgumentError =>
+    {result, _} := self
+      with: #{}
+      ask: [:hub | (self trackerAt: hub) issue: self name mark: "m" token: self class token]
+    self assert: result isError
+    self assert: result error kind equals: #argument_error
+    self assert: (result error hint includesSubstring: "acme/shop#12")
+
+  testInvalidKeyIsArgumentError =>
+    {result, _} := self
+      with: #{}
+      ask: [:hub | (self trackerAt: hub) issue: "not-a-key" mark: "m" token: self class token]
+    self assert: result isError
+    self assert: result error kind equals: #argument_error
+
+  // --- Statuses and labels ---
+  testStatusesOfRepositoryWithStatusRule =>
+    pages := #{
+      "GET /repos/acme/shop/labels?per_page=100&page=1" => #(
+        #{"id" => 1, "name" => "bug"},
+        #{"id" => 3, "name" => "status:todo"},
+        #{"id" => 4, "name" => "status:doing"}
+      )
+    }
+    rules := #{"status" => self statusRule}
+    {result, _} := self
+      with: pages
+      ask: [:hub |
+        (self trackerAt: hub byLabels: rules) statusesOf: "acme/shop" token: self class token
+      ]
+    self assert: (result unwrap collect: [:s | s name]) equals: #("status:todo", "status:doing")
+
+  testStatusesOfRepositoryWithoutRuleIsEmpty =>
+    {result, _} := self
+      with: #{}
+      ask: [:hub | (self trackerAt: hub) statusesOf: "acme/shop" token: self class token]
+    self assert: result unwrap equals: #()
+
+  testLabelsAndLabelsBy =>
+    pages := #{
+      "GET /repos/acme/shop/labels/bug" => #{"id" => 1, "name" => "Bug"},
+      "GET /repos/acme/shop/labels/missing" => {404, #(), #{"message" => "Not Found"}},
+      "GET /repos/acme/shop/labels?per_page=100&page=1" => #(
+        #{"id" => 1, "name" => "Bug"},
+        #{"id" => 2, "name" => "size: S"},
+        #{"id" => 3, "name" => "size: M", "archived_at" => "2026-01-01T00:00:00Z"}
+      )
+    }
+    dummy := TrackedIssue new: #{
+      #key => self name,
+      #id => "12",
+      #url => "u",
+      #status => (TrackedStatus id: "open" name: "open")
+    }
+    sizeRule := LabelRule new: #{#name => "size", #prefix => "size:"}
+    {result, _} := self
+      with: pages
+      ask: [:hub |
+        t := self trackerAt: hub
+        named := (t labels: #("bug", "missing") for: dummy token: self class token) unwrap
+        groups := (t labelsOfGroups: #("size") for: dummy token: self class token) unwrap
+        byRule := (t labelsBy: #(sizeRule) in: "acme/shop" token: self class token) unwrap
+        {named, groups, byRule}
+      ]
+    {named, groups, byRule} := result
+    self assert: (named collect: [:l | l name]) equals: #("Bug")
+    self assert: groups equals: #()
+    self assert: (byRule collect: [:l | l name]) equals: #("size: S")
+
+  // --- Assignee lookup ---
+  testPersonChecksAssigneeAndNormalizesLogin =>
+    pages := #{
+      "GET /repos/acme/shop/assignees/ann" => {204, #(), ""},
+      "GET /users/ann" => #{"login" => "Ann"}
+    }
+    {result, _} := self
+      with: pages
+      ask: [:hub | (self trackerAt: hub) person: "@ann" token: self class token]
+    person := result unwrap
+    self assert: {person id, person name} equals: {"Ann", "Ann"}
+
+  testUnknownPersonIsArgumentError =>
+    {result, _} := self
+      with: #{}
+      ask: [:hub | (self trackerAt: hub) person: "ghost" token: self class token]
+    self assert: result isError
+    self assert: result error kind equals: #argument_error
+    self assert: (result error hint includesSubstring: "ghost")
+
+  // --- Who moved status and label ids ---
+  testWhoMovedReadsLastStatusLabelEvent =>
+    statusLabel := TrackedLabel id: "status:doing" name: "status:doing"
+    issue := TrackedIssue new: #{
+      #key => self name,
+      #id => "12",
+      #url => "u",
+      #status => (TrackedStatus labelled: #(statusLabel))
+    }
+    pages := #{
+      "GET /repos/acme/shop/issues/12/events?per_page=100&page=1" => #(
+        #{
+          "event" => "labeled",
+          "label" => #{"name" => "status:doing"},
+          "actor" => #{"login" => "first"}
+        },
+        #{
+          "event" => "labeled",
+          "label" => #{"name" => "status:doing"},
+          "actor" => #{"login" => "second"}
+        }
+      )
+    }
+    {result, _} := self
+      with: pages
+      ask: [:hub | (self trackerAt: hub) whoMoved: issue token: self class token]
+    self assert: result unwrap equals: "second"
+
+  testWhoMovedReturnsNilWithoutStatusLabels =>
+    issue := TrackedIssue new: #{
+      #key => self name,
+      #id => "12",
+      #url => "u",
+      #status => (TrackedStatus id: "Todo" name: "Todo")
+    }
+    {result, _} := self
+      with: #{}
+      ask: [:hub | (self trackerAt: hub) whoMoved: issue token: self class token]
+    self assert: result unwrap equals: nil
+
+  testIdsOfMapsLabelNamesAndUsesEmptyStringForMissing =>
+    pages := #{
+      "GET /repos/acme/shop/labels/Go" => #{"id" => 77, "name" => "Go"},
+      "GET /repos/acme/shop/labels/nope" => {404, #(), #{"message" => "Not Found"}}
+    }
+    {result, _} := self
+      with: pages
+      ask: [:hub |
+        (self trackerAt: hub) idsOf: #("Go", "nope") in: "acme/shop" token: self class token
+      ]
+    self assert: result unwrap equals: #{"go" => "77", "nope" => ""}
+
+  // --- Unsupported direct methods on GitHubIssues ---
+  testTextOfAndCommentsRefuseDirectCalls =>
+    dummy := TrackedIssue new: #{
+      #key => self name,
+      #id => "12",
+      #url => "u",
+      #status => (TrackedStatus id: "open" name: "open")
+    }
+    comment := TrackedComment id: "c1" url: "u" text: "old"
+    {result, _} := self
+      with: #{}
+      ask: [:hub |
+        t := self trackerAt: hub
+        {
+          t textOf: self name without: "m" token: self class token,
+          t comment: "hi" on: dummy mark: "m" token: self class token,
+          t comment: comment text: "new" token: self class token
+        }
+      ]
+    {textRes, newRes, editRes} := result
+    self assert: textRes isError
+    self assert: newRes isError
+    self assert: editRes isError
